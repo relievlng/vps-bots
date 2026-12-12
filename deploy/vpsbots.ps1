@@ -6,14 +6,16 @@
 #                     has newer commits, they're merged on GitHub's side only: the live folders are never touched.
 #   -Action Redeploy  Save first, then brings GitHub's newest code into the live folders and installs packages where
 #                     package.json / requirements.txt changed. The VPS Manager restarts the bots afterwards.
-#   -Action Kit       packs what never goes to GitHub (settings, data, tunnel credentials, a database dump) into a zip
-#                     for a move to a new VPS. The VPS Manager runs it after it has stopped the bots.
+#   -Action Kit       packs what never goes to GitHub (settings, data, tunnel credentials, a database dump, the
+#                     scheduled tasks) into a zip for a move to a new VPS. The VPS Manager runs it after it has stopped
+#                     the bots.
+#   -Action Bundle    writes the repo's code as one git bundle file (-Out), which a new VPS clones from.
 # Secrets (.env files, data folders, keys) are never copied into the repo, and every save is checked for known secret
 # values and token-shaped text before it's committed. The last output line is "@@RESULT@@{json}" for the panel.
 # Keep this file plain ASCII: Windows PowerShell 5.1 reads it in the ANSI code page.
 [CmdletBinding()]
 param(
-    [ValidateSet('Status', 'Save', 'Redeploy', 'Kit')]
+    [ValidateSet('Status', 'Save', 'Redeploy', 'Kit', 'Bundle')]
     [string]$Action = 'Status',
     [string[]]$Only,          # part ids (default: all)
     [switch]$Json,            # Status: print JSON only
@@ -25,7 +27,8 @@ param(
     [string]$Trailer,         # Save: a last line for the commit message (e.g. Co-Authored-By)
     [string]$Manifest,        # default: deploy\bots.json next to this script
     [string]$KitOut,          # Kit: where the zip goes
-    [string]$PanelDb          # Kit: a consistent copy of the VPS Manager's database to put in the kit
+    [string]$PanelDb,         # Kit: a consistent copy of the VPS Manager's database to put in the kit
+    [string]$Out              # Bundle: where the bundle file goes
 )
 
 $ErrorActionPreference = 'Stop'
@@ -662,6 +665,19 @@ function New-Kit {
                 $n = Copy-Tree $src (Join-Path $stage "parts\$($p.id)\files\$d") @('*.log')
                 $entry.data += [ordered]@{ folder = $d; files = $n }
             }
+            # the bot's own git history (its own GitHub repo, updates), so it keeps working the same on the new VPS
+            if ($p.kit.gitDir -and (Test-Path -LiteralPath (Join-Path $p.path '.git') -PathType Container)) {
+                $src = Join-Path $p.path '.git'
+                $dstRoot = Join-Path $stage "parts\$($p.id)\files\.git"
+                $n = 0
+                foreach ($f in [IO.Directory]::EnumerateFiles($src, '*', [IO.SearchOption]::AllDirectories)) {
+                    $dst = Join-Path $dstRoot $f.Substring($src.Length + 1)
+                    $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst)
+                    [IO.File]::Copy($f, $dst, $true)
+                    $n++
+                }
+                $entry.gitDir = $n
+            }
             if ($p.kit.mariadb) {
                 $envMap = Get-EnvMap (Join-Path $p.path $p.kit.mariadb)
                 $db = $envMap['DB_NAME']
@@ -684,14 +700,36 @@ function New-Kit {
                 }
             }
             $info.parts += $entry
-            Say "   $($p.name): $($entry.secrets.Count) settings file(s), $(@($entry.data).Count) data folder(s)"
+            Say "   $($p.name): $($entry.secrets.Count) settings file(s), $(@($entry.data).Count) data folder(s)$(if ($entry.gitDir) { ', its git history' })"
         }
         foreach ($m in @($Config.move.folders)) {
             if (-not (Test-Path -LiteralPath $m.path -PathType Container)) { continue }
             $n = Copy-Tree $m.path (Join-Path $stage "move\$($m.id)") $Config.move.skip
-            $info.move += [ordered]@{ id = $m.id; path = $m.path; service = $m.service; files = $n }
+            # the service's command line as it is here, so the new VPS runs it the same way
+            $svcPath = $null
+            if ($m.service) {
+                $svc = Get-CimInstance Win32_Service -Filter "Name='$($m.service)'" -ErrorAction SilentlyContinue
+                if ($svc) { $svcPath = [string]$svc.PathName }
+            }
+            if (-not $svcPath -and $m.config) {
+                $svcPath = '"' + $Config.move.cloudflared + '" --config "' + (Join-Path $m.path $m.config) + '" tunnel run'
+            }
+            $info.move += [ordered]@{ id = $m.id; path = $m.path; service = $m.service; servicePath = $svcPath; task = $m.task; files = $n }
             Say "   $($m.id): $n file(s)"
         }
+        # the scheduled tasks, exported as they are (the new VPS runs them as SYSTEM)
+        $info.tasks = @()
+        foreach ($t in @($Config.move.tasks)) {
+            $task = @(Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) | Select-Object -First 1
+            if (-not $task) { Say "   !! No scheduled task '$t' here, so the new VPS won't get one"; continue }
+            $xml = Export-ScheduledTask -TaskName $t -TaskPath $task.TaskPath
+            $file = 'tasks/' + ($t -replace '[^A-Za-z0-9_-]', '_') + '.xml'
+            $dst = Join-Path $stage ($file.Replace('/', '\'))
+            $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst)
+            [IO.File]::WriteAllText($dst, $xml, (New-Object Text.UnicodeEncoding $false, $true))
+            $info.tasks += [ordered]@{ name = $t; path = $task.TaskPath; file = $file; user = $task.Principal.UserId }
+        }
+        Say "   scheduled tasks: $(@($info.tasks).Count)"
         if ($PanelDb -and (Test-Path -LiteralPath $PanelDb -PathType Leaf)) {
             $null = New-Item -ItemType Directory -Force -Path (Join-Path $stage 'panel')
             [IO.File]::Copy($PanelDb, (Join-Path $stage 'panel\panel.db'), $true)
@@ -800,6 +838,19 @@ try {
                 $r.saved = $saved.Committed
                 $r.savedFiles = $saved.Files
                 Write-Result $r
+            } finally { Unlock-Repo }
+        }
+        'Bundle' {
+            if (-not $Out) { Fail '-Out is needed' }
+            Lock-Repo
+            try {
+                $head = Get-Rev HEAD
+                if (-not $head) { Fail 'The repo has no commits yet.' }
+                if (Test-Path -LiteralPath $Out) { Remove-Item -LiteralPath $Out -Force }
+                $b = Invoke-Git bundle create -q $Out HEAD $Branch
+                if ($b.Code -ne 0) { Fail "git bundle failed: $($b.Out)" }
+                Say "Bundle ready ($([Math]::Round((Get-Item -LiteralPath $Out).Length / 1MB, 1)) MB, $((Get-CommitInfo HEAD).short))."
+                Write-Result ([ordered]@{ bundle = $Out; head = $head; size = (Get-Item -LiteralPath $Out).Length })
             } finally { Unlock-Repo }
         }
         'Kit' {

@@ -12,7 +12,7 @@
       "exclude": ["MOVED-OUT.txt"],
       "panelBot": "da-trenches",
       "deps": { "npm": ["package.json", "package-lock.json"] },
-      "kit": { "secrets": [".env"], "data": ["data"] }
+      "kit": { "secrets": [".env"], "data": ["data"], "gitDir": true }
     },
     {
       "id": "voidbots",
@@ -33,6 +33,7 @@
       "path": "C:\\voidbots",
       "select": "only",
       "include": ["start-bots.ps1", "register-voidbots-task.ps1"],
+      "panelBot": "voidbots",
       "kit": { "secrets": ["void.env", "staff.env", "customer.env", "media.env"], "data": ["data"] }
     },
     {
@@ -44,7 +45,7 @@
       "exclude": [],
       "panelBot": "novel",
       "deps": { "pip": ["requirements.txt"] },
-      "kit": { "secrets": [".env"], "data": ["data"], "mariadb": ".env" }
+      "kit": { "secrets": [".env"], "data": ["data"], "mariadb": ".env", "gitDir": true }
     },
     {
       "id": "048",
@@ -80,13 +81,18 @@
     }
   ],
   "move": {
-    "$comment": "Only used when moving to a new VPS: these folders carry tunnel settings and credentials, so they go in the move kit (never in git).",
+    "$comment": "Only used when moving to a new VPS (deploy\\new-vps.ps1). 'folders' carry tunnel settings and credentials, so they travel in the move kit (never in git); each runs as a Windows service there ('task': here it's that scheduled task instead). 'tasks' are the scheduled tasks the kit copies (they run as SYSTEM on the new VPS). The handover turns them off here first, then stops every bot, so no bot runs on both VPSs; the panel's own task keeps running here until the move is done.",
     "folders": [
       { "id": "tunnel-winksleftnut", "path": "C:\\ProgramData\\winksleftnut-tunnel", "service": "cloudflared-winksleftnut" },
       { "id": "tunnel-discordbot", "path": "C:\\ProgramData\\discordbot-tunnel", "service": "cloudflared-discordbot" },
       { "id": "tunnel-novel", "path": "C:\\Users\\wink\\.cloudflared", "service": "cloudflared-novel-bot" },
-      { "id": "tunnel-048", "path": "C:\\Users\\Administrator\\.cloudflared", "service": "cloudflared-048", "task": "CloudflaredTunnel" }
+      { "id": "tunnel-048", "path": "C:\\Users\\Administrator\\.cloudflared", "service": "cloudflared-048", "task": "CloudflaredTunnel", "config": "config.yml" }
     ],
-    "skip": ["*.log", "*.bak", "*.bak-*", "*.before-*"]
+    "skip": ["*.log", "*.bak", "*.bak-*", "*.before-*"],
+    "tasks": ["DaTrenchesBots", "DaTrenchesRelay", "DiscordBot", "VoidBots", "GitHub Auto-Update", "Keep Bot Running", "Bot Control Panel"],
+    "helpers": ["Keep Bot Running", "GitHub Auto-Update", "DaTrenchesRelay"],
+    "panel": { "part": "vps-manager", "task": "Bot Control Panel", "port": 8095 },
+    "runtimes": { "node": "26.13.1", "python": "3.12.10", "pythonDir": "C:\\Python312", "mariadb": "13.1.2" },
+    "cloudflared": "C:\\Program Files (x86)\\cloudflared\\cloudflared.exe"
   }
 }
