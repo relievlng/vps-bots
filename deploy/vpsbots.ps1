@@ -22,6 +22,7 @@ param(
     [switch]$NoPush,          # Save: commit here only
     [string]$Message,         # Save: commit message
     [string]$By,              # who asked (shown in the commit message)
+    [string]$Trailer,         # Save: a last line for the commit message (e.g. Co-Authored-By)
     [string]$Manifest,        # default: deploy\bots.json next to this script
     [string]$KitOut,          # Kit: where the zip goes
     [string]$PanelDb          # Kit: a consistent copy of the VPS Manager's database to put in the kit
@@ -86,6 +87,17 @@ function Get-GitZ([string]$Dir, [string[]]$GitArgs) {
     } finally { $ErrorActionPreference = $old }
     if ($code -ne 0) { Fail "git $($GitArgs -join ' ') failed in $Dir (exit code $code)" }
     return @($raw -split [char]0 | Where-Object { $_ -ne '' })
+}
+
+# Files are stored byte for byte. Some bots carry their own .gitattributes (line-ending conversion), which would
+# otherwise apply inside this repo too; .git\info\attributes outranks every .gitattributes in the tree.
+function Set-RepoAttributes {
+    $file = Join-Path $Repo '.git\info\attributes'
+    $want = '* -text -eol -filter -ident -working-tree-encoding'
+    $cur = if (Test-Path -LiteralPath $file) { [IO.File]::ReadAllText($file) } else { '' }
+    if ($cur.Contains($want)) { return }
+    $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $file)
+    [IO.File]::WriteAllText($file, ($cur.TrimEnd() + "`n" + $want + "`n").TrimStart(), (New-Object Text.UTF8Encoding $false))
 }
 
 function Get-Rev([string]$Rev) {
@@ -428,6 +440,7 @@ function Save-Live($Parts) {
         }
         if ($By) { $lines += ''; $lines += "Saved by $By on $env:COMPUTERNAME." }
     }
+    if ($Trailer) { $lines += ''; $lines += $Trailer }
     $r = Invoke-Git commit -q --no-verify -F (Write-CommitMessage ($lines -join "`n"))
     if ($r.Code -ne 0) { Fail "git commit failed: $($r.Out)" }
     $new = Get-CommitInfo HEAD
@@ -747,6 +760,7 @@ function Get-Status {
 # ---- main -----------------------------------------------------------------------------------------------------------
 try {
     if (-not (Test-Path -LiteralPath (Join-Path $Repo '.git'))) { Fail "$Repo isn't a git repo." }
+    Set-RepoAttributes
     switch ($Action) {
         'Status' {
             $s = Get-Status
