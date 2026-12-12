@@ -13,6 +13,7 @@ import { BotDetail } from "./pages/BotDetail";
 import { ActivityPage } from "./pages/Activity";
 import { Team } from "./pages/Team";
 import { SettingsPage } from "./pages/Settings";
+import { DeployPage } from "./pages/Deploy";
 import { SubscriptionsHub } from "./pages/subs/SubscriptionsHub";
 import { SubscriptionDetail } from "./pages/subs/SubscriptionDetail";
 import { CustomerDetail } from "./pages/subs/CustomerDetail";
@@ -48,6 +49,7 @@ function Authed() {
           <Route path="customers/:id" element={<CustomerDetail />} />
           <Route path="activity" element={<ActivityPage />} />
           <Route path="team" element={<Team />} />
+          <Route path="deploy" element={<DeployPage />} />
           <Route path="settings" element={<SettingsPage />} />
           <Route path="*" element={<Empty icon={Compass} title="Page not found">That page doesn't exist.</Empty>} />
         </Route>

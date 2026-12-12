@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router";
-import { Activity, CreditCard, LayoutDashboard, LogOut, Menu, Settings, Users, WifiOff, X } from "lucide-react";
+import { Activity, CreditCard, LayoutDashboard, LogOut, Menu, Rocket, Settings, Users, WifiOff, X } from "lucide-react";
 import { BASE } from "../lib/api";
 import { useCan, useMe, useOverview, type Bot } from "../lib/session";
 import { Avatar, LogoMark, StatusDot, cx } from "./ui";
@@ -71,6 +71,7 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
       <SideLink to="/subscriptions" icon={CreditCard}>Subscriptions</SideLink>
       <SideLink to="/activity" icon={Activity}>Activity</SideLink>
       <SideLink to="/team" icon={Users}>Team</SideLink>
+      {isOwner && <SideLink to="/deploy" icon={Rocket}>Deploy</SideLink>}
       {isOwner && <SideLink to="/settings" icon={Settings}>Settings</SideLink>}
       <div className="side-label">
         <span>Bots</span>

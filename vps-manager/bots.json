@@ -153,7 +153,7 @@
     {
       "id": "voidbots",
       "name": "VoidBots",
-      "description": "Void, staff, customer and media bots (Python) and the Void auth server (Node).",
+      "description": "Void, staff, customer and media bots (Python).",
       "language": "python",
       "python": "C:\\Python312\\python.exe",
       "kind": "bot",
@@ -186,27 +186,18 @@
           "commandLine": "*voidbots-v2-update\\media_bot.py*",
           "restart": "[void](Stop-ProcessTree -Name 'python.exe' -CommandLine '*voidbots-v2-update\\media_bot.py*'); Start-Sleep 2; & C:\\voidbots\\start-bots.ps1 -Only media_bot",
           "token": { "file": "C:\\voidbots\\media.env", "key": "MEDIA_TOKEN" }
-        },
-        {
-          "name": "Auth server",
-          "image": "node.exe",
-          "parentCommandLine": "*C:\\voidbots\\start-auth.ps1*",
-          "optional": true,
-          "restart": "Restart-BotTask -TaskName 'VoidAuthServer' -Script 'C:\\voidbots\\start-auth.ps1'"
         }
       ],
       "actions": {
-        "start": "Start-BotTask -TaskName 'VoidAuthServer'; if ((Get-ScheduledTask -TaskName 'VoidBots').State -eq 'Disabled') { Enable-ScheduledTask -TaskName 'VoidBots' | Out-Null; Write-Output \"Turned the VoidBots task back on (every 5 minutes it starts any Void bot that stopped).\" }; & C:\\voidbots\\start-bots.ps1",
-        "stop": "if ((Get-ScheduledTask -TaskName 'VoidBots').State -ne 'Disabled') { Disable-ScheduledTask -TaskName 'VoidBots' | Out-Null; Write-Output \"Turned off the VoidBots task so the bots stay stopped (Start turns it back on).\" }; for ($i = 0; $i -lt 60 -and (Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*-File*C:\\voidbots\\start-bots.ps1*' }); $i++) { Start-Sleep 1 }; foreach ($b in 'void_bot','staff_bot','customer_bot','media_bot') { [void](Stop-ProcessTree -Name 'python.exe' -CommandLine \"*voidbots-v2-update\\$b.py*\") }; Stop-BotTask -TaskName 'VoidAuthServer' -Script 'C:\\voidbots\\start-auth.ps1'",
+        "start": "if ((Get-ScheduledTask -TaskName 'VoidBots').State -eq 'Disabled') { Enable-ScheduledTask -TaskName 'VoidBots' | Out-Null; Write-Output \"Turned the VoidBots task back on (every 5 minutes it starts any Void bot that stopped).\" }; & C:\\voidbots\\start-bots.ps1",
+        "stop": "if ((Get-ScheduledTask -TaskName 'VoidBots').State -ne 'Disabled') { Disable-ScheduledTask -TaskName 'VoidBots' | Out-Null; Write-Output \"Turned off the VoidBots task so the bots stay stopped (Start turns it back on).\" }; for ($i = 0; $i -lt 60 -and (Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*-File*C:\\voidbots\\start-bots.ps1*' }); $i++) { Start-Sleep 1 }; foreach ($b in 'void_bot','staff_bot','customer_bot','media_bot') { [void](Stop-ProcessTree -Name 'python.exe' -CommandLine \"*voidbots-v2-update\\$b.py*\") }",
         "restart": "if ((Get-ScheduledTask -TaskName 'VoidBots').State -eq 'Disabled') { Enable-ScheduledTask -TaskName 'VoidBots' | Out-Null; Write-Output \"Turned the VoidBots task back on (every 5 minutes it starts any Void bot that stopped).\" }; foreach ($b in 'void_bot','staff_bot','customer_bot','media_bot') { [void](Stop-ProcessTree -Name 'python.exe' -CommandLine \"*voidbots-v2-update\\$b.py*\") }; Start-Sleep 2; & C:\\voidbots\\start-bots.ps1"
       },
       "logs": [
         "C:\\voidbots\\void_bot-err.log",
         "C:\\voidbots\\staff_bot-err.log",
         "C:\\voidbots\\customer_bot-err.log",
-        "C:\\voidbots\\media_bot-err.log",
-        "C:\\voidbots\\auth_server.log",
-        "C:\\voidbots\\auth_server-err.log"
+        "C:\\voidbots\\media_bot-err.log"
       ],
       "git": {
         "branch": "main"

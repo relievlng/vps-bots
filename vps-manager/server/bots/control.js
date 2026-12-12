@@ -12,6 +12,7 @@ import { Jobs, runPowerShell, detail, summary, quote } from "./jobs.js";
 import { system } from "./system.js";
 import { ConsoleHub } from "./console.js";
 import { commandsFor, parseCommand } from "./commands.js";
+import { registerDeploy } from "./deploy.js";
 
 export const CONTROL_VERSION = "2.0.0";
 
@@ -435,6 +436,9 @@ export function createControl({ root, configFile, dataDir, onFinish }) {
     if (!allowed.includes(body.op)) throw new HttpError(400, "unknown operation");
     return runNovelBridge(bot, body);
   });
+
+  // Deploy page: every bot's code in one GitHub repo (save, redeploy, move to a new VPS): deploy.js
+  registerDeploy({ route, jobs, runPowerShell, quote, helpers: HELPERS, dataDir, getBots: () => (reload(), bots), runAction, botState, snapshot, gitExe: gitlib.findGit() });
 
   /** Handles one request, e.g. call("GET", "/v1/bots/novel/logs?file=1"). */
   async function call(method, target, body = {}) {

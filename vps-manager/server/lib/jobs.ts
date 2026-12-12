@@ -19,12 +19,15 @@ export interface AgentJob {
 export async function startJob(env: Env, opts: {
   botId: string; action: string; user?: User | null; trigger?: "manual" | "webhook" | "billing"; force?: boolean;
   commitFrom?: string | null; commitMessage?: string | null; extra?: Record<string, unknown>; detail?: string | null;
+  /** bot control's address for it, when it isn't one of a bot's (the Deploy page's jobs) */
+  path?: string;
 }): Promise<AgentJob> {
   const meta = {
     user: opts.user?.username ?? null, userId: opts.user?.id ?? null, role: opts.user?.role ?? null,
     trigger: opts.trigger ?? "manual", ...opts.extra,
   };
-  const path = opts.action === "link" ? `/v1/bots/${opts.botId}/git/link`
+  const path = opts.path ? opts.path
+    : opts.action === "link" ? `/v1/bots/${opts.botId}/git/link`
     : opts.action === "command" ? `/v1/bots/${opts.botId}/command`
     : opts.action === "restart-part" ? `/v1/bots/${opts.botId}/parts/${encodeURIComponent(String(opts.extra?.part ?? ""))}/restart`
     : `/v1/bots/${opts.botId}/actions/${opts.action}`;

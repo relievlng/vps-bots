@@ -11,6 +11,8 @@ import { bots } from "./routes/bots";
 import { subs } from "./routes/subs";
 import { admin } from "./routes/admin";
 import { pub } from "./routes/public";
+import { deploy } from "./routes/deploy";
+import { move } from "./routes/move";
 import { AgentError } from "./lib/agent";
 import { enforceBilling } from "./lib/billing";
 
@@ -27,6 +29,8 @@ export function createApp() {
 
   // No login: license API (API key) and the GitHub webhook (signature)
   app.route("/api", pub);
+  // A new VPS being set up by the Deploy page's "Move to a new VPS" (its one-time code)
+  app.route("/api/move", move);
 
   // Everything else under /api needs a session
   const api = new Hono<AppEnv>();
@@ -41,6 +45,7 @@ export function createApp() {
   api.route("/", admin);
   api.route("/", bots);
   api.route("/", subs);
+  api.route("/", deploy);
   api.all("*", (c) => c.json({ error: "Not found" }, 404));
   app.route("/api", api);
 
