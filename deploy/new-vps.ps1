@@ -48,7 +48,7 @@ function Invoke-Move([string]$Method, [string]$What, $Body) {
             $status = 0
             try { $status = [int]$_.Exception.Response.StatusCode } catch { }
             $detail = ''
-            try { $detail = (New-Object IO.StreamReader($_.Exception.Response.GetResponseStream())).ReadToEnd() } catch { }
+            if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $detail = $_.ErrorDetails.Message }   # PowerShell 5.1 keeps the reply's body here
             if ($status -ge 400 -and $status -lt 500) {
                 $msg = $detail; try { $msg = ($detail | ConvertFrom-Json).error } catch { }
                 if (-not $msg) { $msg = "HTTP $status" }
@@ -418,8 +418,8 @@ function Invoke-NewVps {
                     $mariadb = Join-Path $maria.Bin 'mariadb.exe'
                     if (-not (Test-Path -LiteralPath $mariadb)) { $mariadb = Join-Path $maria.Bin 'mysql.exe' }
                     $dump = (Join-Path $kitDir ([string]$d.file).Replace('/', '\')) -replace '\\', '/'
-                    Invoke-Native $mariadb @('--user=root', '--host=127.0.0.1', '--default-character-set=utf8mb4', "--execute=SOURCE $dump") $Setup "importing $($d.database)"
-                    Invoke-Native $mariadb @('--user=root', '--host=127.0.0.1', "--execute=SOURCE $($sqlFile -replace '\\', '/')") $Setup "the $($d.database) user"
+                    Invoke-Native $mariadb @('--ssl-verify-server-cert=0', '--user=root', '--host=127.0.0.1', '--default-character-set=utf8mb4', "--execute=SOURCE $dump") $Setup "importing $($d.database)"
+                    Invoke-Native $mariadb @('--ssl-verify-server-cert=0', '--user=root', '--host=127.0.0.1', "--execute=SOURCE $($sqlFile -replace '\\', '/')") $Setup "the $($d.database) user"
                 } finally {
                     Remove-Item Env:\MYSQL_PWD -ErrorAction SilentlyContinue
                     Remove-Item -LiteralPath $sqlFile -Force -ErrorAction SilentlyContinue

@@ -28,7 +28,8 @@ param(
     [string]$Manifest,        # default: deploy\bots.json next to this script
     [string]$KitOut,          # Kit: where the zip goes
     [string]$PanelDb,         # Kit: a consistent copy of the VPS Manager's database to put in the kit
-    [string]$Out              # Bundle: where the bundle file goes
+    [string]$Out,             # Bundle: where the bundle file goes
+    [string]$ResultFile       # the result (or the error) goes there as JSON instead of a @@RESULT@@ line (the VPS Manager uses it)
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,7 +40,7 @@ $Repo = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).ProviderP
 if (-not $Manifest) { $Manifest = Join-Path $PSScriptRoot 'bots.json' }
 $Config = [IO.File]::ReadAllText($Manifest) | ConvertFrom-Json
 $Branch = if ($Config.branch) { [string]$Config.branch } else { 'main' }
-$KeyDir = Join-Path $env:ProgramData 'vps-bots'
+$KeyDir = if ($env:VPS_BOTS_KEY_DIR) { $env:VPS_BOTS_KEY_DIR } else { Join-Path $env:ProgramData 'vps-bots' }   # a test copy points elsewhere
 $KeyFile = Join-Path $KeyDir 'github-deploy-key'
 $KnownHosts = Join-Path $KeyDir 'known_hosts'
 $Python = 'C:\Python312\python.exe'
@@ -54,7 +55,10 @@ foreach ($c in @((Join-Path $env:ProgramFiles 'Git\cmd\git.exe'), (Join-Path ${e
 # would end up in those values instead of on the screen.
 function Say([string]$Text) { if (-not $Json) { [Console]::Out.WriteLine($Text) } }
 function Fail([string]$Text) { throw (New-Object System.ApplicationException $Text) }
-function Write-Result($Object) { [Console]::Out.WriteLine('@@RESULT@@' + ($Object | ConvertTo-Json -Compress -Depth 6)) }
+function Write-Result($Object) {
+    $text = $Object | ConvertTo-Json -Compress -Depth 6
+    if ($ResultFile) { [IO.File]::WriteAllText($ResultFile, $text, (New-Object Text.UTF8Encoding $false)) } else { [Console]::Out.WriteLine('@@RESULT@@' + $text) }
+}
 
 # ---- git --------------------------------------------------------------------------------------------------------------
 # The SSH deploy key (C:\ProgramData\vps-bots) lets the VPS Manager reach the private repo: it runs as a Windows task
@@ -691,9 +695,12 @@ function New-Kit {
                     try {
                         $dbHost = if ($envMap['DB_HOST']) { $envMap['DB_HOST'] } else { '127.0.0.1' }
                         $dbPort = if ($envMap['DB_PORT']) { $envMap['DB_PORT'] } else { '3306' }
-                        $code = Invoke-Native (Join-Path $bin 'mariadb-dump.exe') @("--host=$dbHost", "--port=$dbPort", "--user=$($envMap['DB_USER'])",
+                        $dumpArgs = @("--host=$dbHost", "--port=$dbPort", "--user=$($envMap['DB_USER'])",
                             '--single-transaction', '--routines', '--triggers', '--events', '--default-character-set=utf8mb4',
-                            "--result-file=$out", '--databases', $db) $stage
+                            "--result-file=$out", '--databases', $db)
+                        # on this machine: no certificate to check (without this it prints a scary warning and skips the check anyway)
+                        if ($dbHost -in @('127.0.0.1', 'localhost', '::1')) { $dumpArgs = @('--ssl-verify-server-cert=0') + $dumpArgs }
+                        $code = Invoke-Native (Join-Path $bin 'mariadb-dump.exe') $dumpArgs $stage
                     } finally { Remove-Item Env:\MYSQL_PWD -ErrorAction SilentlyContinue }
                     if ($code -ne 0) { Fail "mariadb-dump failed for $($p.name) (exit code $code)" }
                     $info.mariadb += [ordered]@{ part = $p.id; database = $db; file = "mariadb/$($p.id).sql"; env = $p.kit.mariadb }
@@ -866,6 +873,7 @@ try {
 } catch {
     $msg = $_.Exception.Message
     if (-not ($_.Exception -is [System.ApplicationException])) { $msg += " (line $($_.InvocationInfo.ScriptLineNumber))" }
-    if ($Json) { [Console]::Out.WriteLine((([ordered]@{ error = $msg }) | ConvertTo-Json -Compress)) } else { [Console]::Out.WriteLine("ERROR: $msg") }
+    if ($ResultFile) { [IO.File]::WriteAllText($ResultFile, (([ordered]@{ error = $msg }) | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false)) }
+    elseif ($Json) { [Console]::Out.WriteLine((([ordered]@{ error = $msg }) | ConvertTo-Json -Compress)) } else { [Console]::Out.WriteLine("ERROR: $msg") }
     exit 1
 }
