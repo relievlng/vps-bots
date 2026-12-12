@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Log in · {{ config.BRAND }}{% endblock %}
+{% block body %}
+<main class="container verify-wrap">
+  <div class="card verify-card">
+    <div class="verify-icon fallback"><svg class="i" style="width:36px;height:36px"><use href="#i-lock"/></svg></div>
+    <h1>Log in</h1>
+    <p class="muted">Sign in with Discord to manage your servers.</p>
+    {% if failed %}<div class="verify-note bad"><svg class="i"><use href="#i-alert"/></svg>The security check didn't pass. Please try again.</div>{% endif %}
+    <form class="verify-form" method="post" action="/login">
+      <input type="hidden" name="next" value="{{ next }}">
+      <div class="cf-turnstile" data-sitekey="{{ config.TURNSTILE_SITE_KEY }}" data-theme="dark" data-action="login"
+           data-callback="tsDone" data-expired-callback="tsReset" data-error-callback="tsReset"></div>
+      <button class="btn verify-btn" type="submit" disabled>Continue with Discord</button>
+    </form>
+  </div>
+</main>
+{% endblock %}
+{% block scripts %}{% include "_turnstile.html" %}{% endblock %}

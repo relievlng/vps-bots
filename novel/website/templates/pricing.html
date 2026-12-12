@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}Plans and pricing · {{ config.BRAND_FULL }}{% endblock %}
+{% block body %}
+<main class="container product">
+  <div class="page-head" style="text-align:center">
+    <h1>Plans and pricing</h1>
+    <p>One plan per server.{% if config.TRIAL_DAYS %} New servers get {{ config.TRIAL_DAYS }} days of Pro free when Novel joins, with no key or card.{% endif %}</p>
+  </div>
+
+  <div class="pricing">
+    {% for t in tiers %}
+    <div class="card price-card {{ t.key }}">
+      <div class="plan-name">{{ t.name }}</div>
+      <p class="plan-for">{{ 'Protection and moderation for any server.' if t.key == 'basic' else 'Everything in Basic, plus tickets, web verification, alt detection and trust scores.' }}</p>
+      {% if t.price %}<div class="price">{{ t.price }}{% if config.PRICE_PERIOD %}<small> / {{ config.PRICE_PERIOD }}</small>{% endif %}</div>{% endif %}
+      {% if config.STORE_URL %}
+      <a class="btn{{ ' ghost' if t.key == 'basic' }}" href="{{ config.STORE_URL }}" target="_blank" rel="noopener">Buy {{ t.name }}</a>
+      {% else %}
+      <a class="btn{{ ' ghost' if t.key == 'basic' }}" href="{{ config.INVITE_URL }}" target="_blank" rel="noopener">{{ 'Start the free trial' if config.TRIAL_DAYS else 'Add Novel' }}</a>
+      {% endif %}
+      <ul>
+        {% for f in t.features %}<li><svg class="i"><use href="#i-check"/></svg>{{ f }}</li>{% endfor %}
+      </ul>
+    </div>
+    {% endfor %}
+  </div>
+
+  <h2 class="product-h">Compare plans</h2>
+  <div class="card compare-wrap">
+    <table class="compare">
+      <thead><tr><th></th>{% for t in tiers %}<th>{{ t.name }}{% if t.price %}<small>{{ t.price }}{% if config.PRICE_PERIOD %} / {{ config.PRICE_PERIOD }}{% endif %}</small>{% endif %}</th>{% endfor %}</tr></thead>
+      {% for group, rows in compare %}
+      <tbody>
+        <tr class="compare-group"><th colspan="{{ tiers|length + 1 }}">{{ group }}</th></tr>
+        {% for what, tier in rows %}
+        <tr><td>{{ what }}</td>{% for t in tiers %}
+          <td class="mark">{% if tier == 'basic' or t.key == 'pro' %}<svg class="i yes" aria-label="Included"><use href="#i-check"/></svg>{% else %}<span class="no" aria-label="Not included">-</span>{% endif %}</td>{% endfor %}</tr>
+        {% endfor %}
+      </tbody>
+      {% endfor %}
+    </table>
+  </div>
+
+  <h2 class="product-h">How it works</h2>
+  <div class="card how">
+    <div><div class="n">1</div><b>Get a key</b><small>{% if config.STORE_URL %}<a class="link" href="{{ config.STORE_URL }}" target="_blank" rel="noopener">Buy one from the store</a> for the plan you want.{% else %}Ask the Novel team for a key for the plan you want.{% endif %}</small></div>
+    <div><div class="n">2</div><b>Redeem it</b><small>Run <b style="display:inline">/subscription</b> in your server, or open the Subscription tab in the dashboard, and paste the key.</small></div>
+    <div><div class="n">3</div><b>That's it</b><small>The plan's features unlock straight away. Another key for the same plan adds more time.</small></div>
+  </div>
+
+  <h2 class="product-h">Questions</h2>
+  <div class="faq">
+    {% if config.TRIAL_DAYS %}
+    <details class="card"><summary>Is there a free trial?</summary>
+      <p>Yes. When Novel joins a new server, that server gets {{ config.TRIAL_DAYS }} days of Pro. No key or card needed.</p></details>
+    {% endif %}
+    <details class="card"><summary>Does one plan cover all my servers?</summary>
+      <p>No. Each plan is for one server. Redeem a key in each server you want it in.</p></details>
+    <details class="card"><summary>Can I move from Basic to Pro?</summary>
+      <p>Yes. Redeem a Pro key and Pro starts straight away.</p></details>
+    <details class="card"><summary>What happens when my plan runs out?</summary>
+      <p>The paid features pause until you redeem another key. Your settings stay as they are.</p></details>
+    <details class="card"><summary>Where do I see how long my plan has left?</summary>
+      <p>In the dashboard's Subscription tab, or with <b>/subscription</b> in your server.</p></details>
+  </div>
+</main>
+{% endblock %}

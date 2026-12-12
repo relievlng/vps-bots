@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}Your servers · {{ config.BRAND }}{% endblock %}
+{% block body %}
+<main class="container">
+  <div class="page-head">
+    <h1>Select a server</h1>
+    <p>Servers you manage, plus any where you're on the ticket staff.</p>
+  </div>
+  <div id="servers">
+    <div class="server-grid">
+      {% for _ in range(4) %}<div class="skeleton" style="height:210px"></div>{% endfor %}
+    </div>
+  </div>
+</main>
+{% endblock %}
+{% block scripts %}
+<script>
+(async () => {
+  const root = document.getElementById("servers");
+  try {
+    const d = await api("GET", "/api/servers");
+    const card = (g, action) => `
+      <div class="card server">
+        ${serverIcon(g)}
+        <h3 title="${esc(g.name)}">${esc(g.name)}</h3>
+        ${g.member_count ? `<div class="meta">${g.member_count.toLocaleString()} members</div>` : ""}
+        ${g.plan ? `<div class="plan-tag ${g.plan.tier || "none"}">${esc(g.plan.label)}</div>` : ""}
+        ${action}
+      </div>`;
+    let html = "";
+    html += `<div class="server-grid">` + (d.manage.length
+      ? d.manage.map(g => card(g, `<a class="btn sm" href="/servers/${g.id}">Configure</a>`)).join("")
+      : "") + `</div>`;
+    if (!d.manage.length) html = `<div class="card empty">You don't manage any servers Novel is in yet. Invite it below.</div>`;
+    if (d.staff.length) {
+      html += `<div class="group-title">Ticket staff</div><div class="server-grid">` +
+        d.staff.map(g => card(g, `<a class="btn ghost sm" href="/servers/${g.id}#inbox">${icon("inbox")} Open inbox</a>`)).join("") + `</div>`;
+    }
+    if (d.invite.length) {
+      html += `<div class="group-title">Add Novel</div><div class="server-grid">` +
+        d.invite.map(g => card(g, `<a class="btn ghost sm" href="${esc(d.invite_url)}&guild_id=${g.id}&disable_guild_select=true" target="_blank" rel="noopener">${icon("plus")} Invite</a>`)).join("") + `</div>
+        <p class="faint" style="margin-top:16px;font-size:13px">After inviting, log out and back in to refresh this list.</p>`;
+    }
+    root.innerHTML = html;
+  } catch (e) {
+    root.innerHTML = `<div class="card empty">${esc(e.message)}</div>`;
+  }
+})();
+</script>
+{% endblock %}

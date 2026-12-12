@@ -1,0 +1,9 @@
+node_modules/
+dist/
+build/
+data/
+data-dev/
+logs/
+.env
+.env.dev
+*.log

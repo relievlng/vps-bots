@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>datrenches_bridge clips</title>
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; pointer-events: none; }
+  canvas { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0.01; pointer-events: none; }
+</style>
+</head>
+<body>
+<script>
+// datrenches_bridge v3.6.5 — screen clips for staff (/fivem clip, the Clip buttons under the logs, anticheat flags).
+// 3.6.5: clips can be up to a minute long (the "Clip 1 min" button); longer clips are recorded a little smaller.
+// FiveM hands this page the game's own picture as a WebGL texture. It's drawn onto a small hidden canvas and recorded
+// with MediaRecorder: only the game itself (no sound, no other windows, no other resources' pages). Nothing runs until
+// the server asks for a clip, and the canvas is thrown away afterwards.
+(function () {
+  'use strict';
+  var RESOURCE = typeof GetParentResourceName === 'function' ? GetParentResourceName() : 'datrenches_bridge';
+  var PIECE = 192 * 1024; // bytes of video per message to the game (a multiple of 3, so the base64 pieces join up)
+  var SEND_RATE = 300; // bytes per millisecond: the speed client.lua sends each piece at (300000 a second)
+  var MAX_BYTES = 9500000; // Discord takes files up to 10 MB
+  var busy = false;
+
+  function send(name, body) {
+    return fetch('https://' + RESOURCE + '/' + name, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+      body: JSON.stringify(body),
+    }).then(function (r) { return r.text(); }).catch(function () { return null; });
+  }
+  function sleep(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
+  function nextFrame() { return new Promise(function (resolve) { requestAnimationFrame(function () { resolve(); }); }); }
+
+  // The game's picture on a canvas. FiveM puts the game into a texture whose vertical wrap mode is set to clamp,
+  // mirrored repeat, repeat and clamp again, in that order (the same as FiveM's own menu does).
+  function gameView(canvas) {
+    var gl = canvas.getContext('webgl', {
+      antialias: false, depth: false, stencil: false, alpha: false, desynchronized: true, failIfMajorPerformanceCaveat: false,
+    });
+    if (!gl) throw new Error('WebGL is not available in their game');
+    function shader(type, src) {
+      var s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('shader: ' + gl.getShaderInfoLog(s));
+      return s;
+    }
+    var program = gl.createProgram();
+    gl.attachShader(program, shader(gl.VERTEX_SHADER,
+      'attribute vec2 a_position; attribute vec2 a_texcoord; varying vec2 v_uv;' +
+      'void main() { gl_Position = vec4(a_position, 0.0, 1.0); v_uv = a_texcoord; }'));
+    gl.attachShader(program, shader(gl.FRAGMENT_SHADER,
+      'varying highp vec2 v_uv; uniform sampler2D u_game;' +
+      'void main() { gl_FragColor = texture2D(u_game, v_uv); }'));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error('program: ' + gl.getProgramInfoLog(program));
+    gl.useProgram(program);
+
+    var tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+    gl.texParameterf(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameterf(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameterf(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameterf(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameterf(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.MIRRORED_REPEAT);
+    gl.texParameterf(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    gl.texParameterf(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.uniform1i(gl.getUniformLocation(program, 'u_game'), 0);
+
+    function attribute(name, values) {
+      var buffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(values), gl.STATIC_DRAW);
+      var at = gl.getAttribLocation(program, name);
+      gl.vertexAttribPointer(at, 2, gl.FLOAT, false, 0, 0);
+      gl.enableVertexAttribArray(at);
+    }
+    attribute('a_position', [-1, -1, 1, -1, -1, 1, 1, 1]);
+    attribute('a_texcoord', [0, 0, 1, 0, 0, 1, 1, 1]);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+
+    var running = true;
+    var frames = 0;
+    (function draw() {
+      if (!running) return;
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.finish();
+      frames += 1;
+      requestAnimationFrame(draw);
+    })();
+    return {
+      frames: function () { return frames; },
+      stop: function () {
+        running = false;
+        var lose = gl.getExtension('WEBGL_lose_context');
+        if (lose) lose.loseContext();
+      },
+    };
+  }
+
+  function videoType() {
+    if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') return null;
+    var types = ['video/webm;codecs=vp8', 'video/webm;codecs=vp9', 'video/webm'];
+    for (var i = 0; i < types.length; i += 1) if (MediaRecorder.isTypeSupported(types[i])) return types[i];
+    return null;
+  }
+
+  function base64(bytes) {
+    var parts = [];
+    for (var i = 0; i < bytes.length; i += 8192) parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 8192)));
+    return btoa(parts.join(''));
+  }
+
+  async function record(job) {
+    var token = String(job.token || '');
+    if (busy) {
+      await send('clipStage', { token: token, stage: 'failed', info: 'their game is already recording a clip' });
+      return;
+    }
+    busy = true;
+    var canvas = null;
+    var view = null;
+    var stream = null;
+    try {
+      var type = videoType();
+      if (!type) throw new Error('their game can\'t record video (MediaRecorder is missing)');
+      var seconds = Math.min(Math.max(Number(job.seconds) || 15, 3), 60);
+      // up to 1280 wide (960 for clips over 30 seconds, so a whole minute still looks sharp at the lower bitrate it gets),
+      // the same shape as their screen (even numbers: video encoders want them)
+      var screenW = window.innerWidth || 1920;
+      var screenH = window.innerHeight || 1080;
+      var width = Math.min(seconds > 30 ? 960 : 1280, screenW);
+      var height = Math.round((width * screenH) / screenW / 2) * 2;
+      width = Math.round(width / 2) * 2;
+      canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      document.body.appendChild(canvas);
+      view = gameView(canvas);
+      for (var i = 0; i < 3; i += 1) await nextFrame(); // the game's picture shows up after a frame or two
+      stream = canvas.captureStream(30);
+      var bitrate = Math.min(2500000, Math.floor((7000000 * 8) / seconds)); // keeps any clip, even a minute, under ~7 MB
+      var recorder = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: bitrate });
+      var pieces = [];
+      recorder.ondataavailable = function (ev) { if (ev.data && ev.data.size) pieces.push(ev.data); };
+      var stopped = new Promise(function (resolve) { recorder.onstop = resolve; });
+      var startedAt = performance.now();
+      recorder.start(1000);
+      await send('clipStage', { token: token, stage: 'recording', info: seconds });
+      await sleep(seconds * 1000);
+      recorder.stop();
+      await stopped;
+      var ms = Math.round(performance.now() - startedAt);
+      var frames = view.frames();
+      var blob = new Blob(pieces, { type: 'video/webm' });
+      if (!blob.size) throw new Error('nothing was recorded (their game may be minimized)');
+      if (blob.size > MAX_BYTES) throw new Error('the clip came out too big (' + (blob.size / 1048576).toFixed(1) + ' MB)');
+      var bytes = new Uint8Array(await blob.arrayBuffer());
+      var parts = Math.ceil(bytes.length / PIECE);
+      await send('clipStage', { token: token, stage: 'sending', info: bytes.length, parts: parts, ms: ms, frames: frames, codec: type });
+      // one piece at a time, at the speed they go out, so their connection is never flooded
+      for (var k = 0; k < parts; k += 1) {
+        var data = base64(bytes.subarray(k * PIECE, (k + 1) * PIECE));
+        await send('clipChunk', { token: token, i: k + 1, n: parts, data: data });
+        if (k + 1 < parts) await sleep(Math.floor(data.length / SEND_RATE));
+      }
+    } catch (err) {
+      await send('clipStage', { token: token, stage: 'failed', info: String((err && err.message) || err).slice(0, 180) });
+    } finally {
+      if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+      if (view) view.stop();
+      if (canvas && canvas.parentNode) canvas.parentNode.removeChild(canvas);
+      busy = false;
+    }
+  }
+
+  window.addEventListener('message', function (ev) {
+    var d = ev.data;
+    if (!d || d.type !== 'datrenches:clip' || typeof d.token !== 'string') return;
+    record(d);
+  });
+})();
+</script>
+</body>
+</html>

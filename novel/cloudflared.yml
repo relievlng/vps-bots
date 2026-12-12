@@ -1,0 +1,41 @@
+# Cloudflare Tunnel configuration for logicoce.com
+#
+# Setup steps:
+#   1. Install cloudflared: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/
+#   2. Authenticate:  cloudflared tunnel login
+#   3. Create tunnel: cloudflared tunnel create novel-bot
+#      (copy the tunnel ID it prints and replace YOUR_TUNNEL_ID below)
+#   4. Copy this file to %USERPROFILE%\.cloudflared\config.yml
+#   5. Add DNS records in Cloudflare dashboard (or run the command below):
+#        cloudflared tunnel route dns novel-bot panel.logicoce.com
+#        cloudflared tunnel route dns novel-bot staff.logicoce.com
+#        cloudflared tunnel route dns novel-bot tickets.logicoce.com
+#   6. Run as a Windows service:
+#        cloudflared service install
+#        Start-Service cloudflared
+
+tunnel: 5802e557-3297-42a9-8002-17b26eaa9bd6
+credentials-file: C:\Users\wink\.cloudflared\5802e557-3297-42a9-8002-17b26eaa9bd6.json
+
+ingress:
+  # Staff management dashboard
+  - hostname: staff.logicoce.com
+    service: http://127.0.0.1:3000
+    originRequest:
+      noTLSVerify: false
+      connectTimeout: 10s
+
+  # Main bot settings panel
+  - hostname: panel.logicoce.com
+    service: http://127.0.0.1:3000
+    originRequest:
+      connectTimeout: 10s
+
+  # Legacy ticket dashboard
+  - hostname: tickets.logicoce.com
+    service: http://127.0.0.1:8080
+    originRequest:
+      connectTimeout: 10s
+
+  # Catch-all (required by cloudflared)
+  - service: http_status:404

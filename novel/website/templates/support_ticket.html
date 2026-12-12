@@ -1,0 +1,122 @@
+{% extends "base.html" %}
+{% block title %}Ticket #{{ '%04d'|format(ticket.ticket_number) }} · {{ guild.name }}{% endblock %}
+{% block body %}
+<main class="container" style="max-width:900px">
+  <a class="back-link" href="/support/{{ guild.id }}"><svg class="i"><use href="#i-back"/></svg>{{ guild.name }} support</a>
+  <div class="ticket-head">
+    <div>
+      <div class="t-kicker">#{{ '%04d'|format(ticket.ticket_number) }} · {{ ticket.category_name or 'General' }}</div>
+      <h1>{{ ticket.subject or 'No subject' }}</h1>
+      {% set s = {'open': ('Waiting for staff', 'warn'), 'pending': ('Staff replied', 'info'), 'closed': ('Closed', 'muted')}[ticket.status] %}
+      <div class="t-tags" style="margin-top:10px"><span class="status {{ s[1] }}" id="status">{{ s[0] }}</span></div>
+    </div>
+    {% if ticket.status != 'closed' %}<button class="btn danger sm" id="close-btn"><svg class="i"><use href="#i-lock"/></svg>Close ticket</button>{% endif %}
+  </div>
+
+  <div class="card chat-card">
+    <div class="chat" id="chat"></div>
+    {% if ticket.status != 'closed' and locked %}
+    <div class="chat-closed"><svg class="i"><use href="#i-lock"/></svg>Replies are paused because this server's Novel plan doesn't include tickets right now. You can still close the ticket.</div>
+    {% elif ticket.status != 'closed' %}
+    <form class="composer" id="reply-form">
+      <textarea name="content" rows="1" maxlength="4000" placeholder="Write a reply"></textarea>
+      <button class="btn sm" type="submit"><svg class="i"><use href="#i-send"/></svg>Send</button>
+    </form>
+    <div class="composer-hint">Ctrl+Enter to send · Staff replies show up here on their own</div>
+    {% else %}
+    <div class="chat-closed"><svg class="i"><use href="#i-lock"/></svg>This ticket is closed{% if ticket.close_reason %}: {{ ticket.close_reason }}{% endif %}</div>
+    {% if ratings %}
+    {% if ticket.rating %}
+    <div class="rate done">
+      <span class="muted" style="margin-right:6px">Your rating</span>
+      {% for n in range(1, 6) %}<span class="{{ 'on' if n <= ticket.rating }}"><svg class="i"><use href="#i-star"/></svg></span>{% endfor %}
+      {% if ticket.review %}<blockquote class="rate-review">{{ ticket.review }}</blockquote>{% endif %}
+    </div>
+    {% else %}
+    <form class="rate" id="rate" data-rating="0">
+      <span class="muted" style="margin-right:6px">How did we do?</span>
+      {% for n in range(1, 6) %}<button type="button" data-n="{{ n }}" title="{{ n }} out of 5"><svg class="i"><use href="#i-star"/></svg></button>{% endfor %}
+      <div class="rate-more" hidden>
+        <textarea name="review" maxlength="500" rows="3" placeholder="Add a short review (optional)"></textarea>
+        <div class="rate-foot"><small class="faint">Written reviews can be shown on our website with your Discord name.</small>
+          <button class="btn sm" type="submit">Send rating</button></div>
+      </div>
+    </form>
+    {% endif %}
+    {% endif %}
+    {% endif %}
+  </div>
+  <p class="faint" style="font-size:13px;margin-top:14px;text-align:center"><a href="/support/{{ guild.id }}">Open another ticket</a></p>
+</main>
+{% endblock %}
+{% block scripts %}
+<script>
+(() => {
+  const ME = "{{ user.user_id }}", API = "/api/support/{{ guild.id }}/ticket/{{ ticket.id }}";
+  const LABEL = { open: ["Waiting for staff", "warn"], pending: ["Staff replied", "info"], closed: ["Closed", "muted"] };
+  const chat = document.getElementById("chat");
+  const messages = {{ messages|tojson }};
+  chat.innerHTML = messages.map(m => bubble(m, m.author_id === ME)).join("") || `<div class="chat-empty">No messages yet.</div>`;
+  chat.scrollTop = chat.scrollHeight;
+
+  const status = document.getElementById("status");
+  const live = liveChat(chat, `${API}/messages`, m => m.author_id === ME, s => {
+    if (s === "closed" && "{{ ticket.status }}" !== "closed") location.reload();
+    if (LABEL[s]) { status.className = `status ${LABEL[s][1]}`; status.textContent = LABEL[s][0]; }
+  });
+
+  const form = document.getElementById("reply-form");
+  if (form) {
+    const ta = form.content;
+    const grow = () => { ta.style.height = "auto"; ta.style.height = Math.min(220, ta.scrollHeight) + "px"; };
+    ta.addEventListener("input", grow);
+    ta.addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) form.requestSubmit(); });
+    form.addEventListener("submit", async e => {
+      e.preventDefault();
+      if (!ta.value.trim()) return;
+      const btn = form.querySelector("button");
+      btn.disabled = true;
+      try {
+        await api("POST", `${API}/reply`, { content: ta.value });
+        ta.value = ""; grow();
+        await live.now();
+        chat.scrollTop = chat.scrollHeight;
+      } catch (err) { toast(err.message, false); }
+      finally { btn.disabled = false; ta.focus(); }
+    });
+  }
+  document.getElementById("close-btn")?.addEventListener("click", async e => {
+    const reason = prompt("Close this ticket? You can add a reason (optional).", "");
+    if (reason === null) return;
+    e.target.disabled = true;
+    try { await api("POST", `${API}/close`, { reason }); toast("Ticket closed"); setTimeout(() => location.reload(), 1200); }
+    catch (err) { toast(err.message, false); e.target.disabled = false; }
+  });
+
+  const rate = document.getElementById("rate");
+  if (rate) {
+    const stars = rate.querySelectorAll("button[data-n]");
+    const show = n => stars.forEach(b => b.classList.toggle("on", +b.dataset.n <= n));
+    stars.forEach(b => {
+      b.onmouseenter = () => show(+b.dataset.n);
+      b.onmouseleave = () => show(+rate.dataset.rating);
+      b.onclick = () => {
+        rate.dataset.rating = b.dataset.n; show(+b.dataset.n);
+        rate.querySelector(".rate-more").hidden = false;
+        rate.review.focus();
+      };
+    });
+    rate.addEventListener("submit", async e => {
+      e.preventDefault();
+      const btn = rate.querySelector("[type=submit]");
+      btn.disabled = true;
+      try {
+        await api("POST", `${API}/rate`, { stars: +rate.dataset.rating, review: rate.review.value });
+        toast("Thanks for the feedback");
+        setTimeout(() => location.reload(), 900);
+      } catch (err) { toast(err.message, false); btn.disabled = false; }
+    });
+  }
+})();
+</script>
+{% endblock %}

@@ -1,0 +1,40 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Node
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.npm/
+.pnpm-store/
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+env/
+site-packages/
+lib/
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Payment mode (switched in Bot Control): the switch, every saved message and the progress
+data/payment-*
+
+# Misc
+logs/
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

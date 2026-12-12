@@ -1,0 +1,19 @@
+{
+  "name": "server-manager-bot",
+  "version": "1.0.0",
+  "description": "Discord bot for member verification and server logging",
+  "main": "src/index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.16.3",
+    "dotenv": "^16.4.5",
+    "express": "^5.3.0",
+    "ua-parser-js": "^2.0.10"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

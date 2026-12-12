@@ -1,0 +1,6 @@
+<script>
+  // The submit button unlocks once Cloudflare's check passes
+  function tsDone() { document.querySelectorAll(".verify-form [type=submit]").forEach(b => (b.disabled = false)); }
+  function tsReset() { document.querySelectorAll(".verify-form [type=submit]").forEach(b => (b.disabled = true)); }
+</script>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>

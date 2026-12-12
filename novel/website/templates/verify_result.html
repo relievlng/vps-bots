@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% set icons = {"verified": "i-check", "already": "i-check", "review": "i-alert", "blocked": "i-x", "error": "i-x"} %}
+{% set titles = {"verified": "You're verified!", "already": "Already verified", "review": "Waiting for review",
+                 "blocked": "Couldn't verify", "error": "Couldn't verify"} %}
+{% block title %}{{ titles[result.status] }} · {{ result.guild }}{% endblock %}
+{% block body %}
+<main class="container verify-wrap">
+  <div class="card verify-card">
+    <div class="verify-state {{ result.status }}"><svg class="i"><use href="#{{ icons[result.status] }}"/></svg></div>
+    <h1>{{ titles[result.status] }}</h1>
+    <p class="muted verify-msg">{{ result.message | replace("**", "") }}</p>
+    <p class="faint">Signed in as {{ name }}</p>
+    <a class="btn {% if result.status not in ('verified', 'already') %}ghost{% endif %}"
+       href="https://discord.com/channels/{{ guild_id }}">Back to Discord</a>
+  </div>
+</main>
+{% endblock %}

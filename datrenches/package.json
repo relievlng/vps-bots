@@ -1,0 +1,19 @@
+{
+  "name": "datrenches-bots",
+  "version": "1.0.0",
+  "description": "Da Trenches FiveM Discord bots (main bot + staff logs bot): rules, verification, AutoMod, honeypot, live status and in-depth Discord/FiveM logs. Purple theme, Components V2, custom emojis.",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "check": "node scripts/check.js",
+    "test": "node scripts/test.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "discord.js": "^14.21.0",
+    "dotenv": "^16.4.5"
+  }
+}

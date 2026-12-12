@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- VPS Manager: three server units with a V cut through them (the cut-out reads as V, what is left as M) and one status light -->
+  <rect width="64" height="64" rx="15" fill="#2563eb"/>
+  <g fill="#fff">
+    <rect x="13" y="13" width="38" height="10" rx="2.5"/>
+    <rect x="13" y="27" width="38" height="10" rx="2.5"/>
+    <rect x="13" y="41" width="38" height="10" rx="2.5"/>
+  </g>
+  <path d="M22 11h20L32 46.5z" fill="#2563eb"/>
+  <circle cx="45" cy="46" r="2.25" fill="#2563eb"/>
+</svg>

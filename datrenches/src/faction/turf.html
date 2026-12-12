@@ -1,0 +1,1025 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#1e1f22">
+<title>Draw your turf</title>
+<!-- The faction bot's turf drawing page (turf.js serves it with the state below filled in). No outside files: the map
+     tiles and the saving go to the bot itself. -->
+<style nonce="__NONCE__">
+:root { --panel: rgba(30, 31, 34, .94); --panel2: #2b2d31; --line: rgba(255, 255, 255, .09); --text: #dbdee1; --muted: #949ba4; --red: #ef4444; --ok: #22c55e; --warn: #f59e0b; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: #0fa8d2; color: var(--text); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; overscroll-behavior: none; }
+canvas#map { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: crosshair; }
+canvas#map.pan { cursor: grab; }
+canvas#map.panning { cursor: grabbing; }
+button { font: inherit; color: inherit; border: 0; background: none; cursor: pointer; padding: 0; }
+button:disabled { cursor: default; }
+a { color: #8ab4ff; }
+.bar { position: fixed; top: 0; left: 0; right: 0; z-index: 5; display: flex; align-items: center; gap: 12px; padding: 10px 14px; padding-top: max(10px, env(safe-area-inset-top)); background: var(--panel); border-bottom: 1px solid var(--line); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+.who { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+.who > div { min-width: 0; }
+.dot { width: 14px; height: 14px; border-radius: 4px; flex: none; box-shadow: 0 0 0 2px rgba(0, 0, 0, .4); }
+.who b { display: block; color: #fff; font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.who small { display: block; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.count { font-weight: 600; padding: 4px 10px; border-radius: 999px; background: var(--panel2); white-space: nowrap; }
+.count.over { background: rgba(239, 68, 68, .22); color: #fca5a5; }
+.save { background: var(--red); color: #fff; font-weight: 700; padding: 9px 20px; border-radius: 8px; white-space: nowrap; }
+.save:hover:not(:disabled) { filter: brightness(1.1); }
+.save:disabled { background: #4e5058; color: #b5bac1; }
+.tools { position: fixed; left: 14px; top: 50%; transform: translateY(-50%); z-index: 4; display: flex; flex-direction: column; gap: 4px; padding: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+.tool { display: flex; flex-direction: column; align-items: center; gap: 2px; width: 66px; padding: 7px 4px; border-radius: 8px; color: var(--muted); font-size: 12px; }
+.tool svg { width: 22px; height: 22px; flex: none; }
+.tool:hover:not(:disabled) { background: rgba(255, 255, 255, .06); color: var(--text); }
+.tool[aria-pressed="true"] { background: rgba(239, 68, 68, .2); color: #fff; box-shadow: inset 0 0 0 1.5px var(--red); }
+.tool:disabled { opacity: .35; }
+.sep { height: 1px; background: var(--line); margin: 3px 4px; flex: none; }
+.zoom { position: fixed; right: 14px; bottom: 22px; z-index: 4; display: flex; flex-direction: column; gap: 6px; }
+.zoom button { width: 44px; height: 44px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line); font-size: 22px; font-weight: 600; display: flex; align-items: center; justify-content: center; }
+.zoom svg { width: 20px; height: 20px; }
+.side { position: fixed; right: 14px; top: 74px; z-index: 4; width: 300px; max-height: calc(100% - 250px); overflow: auto; padding: 14px 16px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; user-select: text; -webkit-user-select: text; }
+.side h2 { margin: 0 0 6px; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.side p { margin: 0 0 10px; }
+.side ul { list-style: none; padding: 0; margin: 0 0 10px; }
+.side li { display: flex; align-items: center; gap: 8px; padding: 4px 6px; margin: 0 -6px; border-radius: 6px; cursor: pointer; }
+.side li:hover { background: rgba(255, 255, 255, .06); }
+.side li.none { cursor: default; color: var(--muted); }
+.side li .n { margin-left: auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.side li .nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.swatch { width: 14px; height: 14px; border-radius: 3px; flex: none; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .3); }
+.foot { color: var(--muted); font-size: 12px; }
+.close { position: absolute; top: 6px; right: 8px; width: 32px; height: 32px; font-size: 22px; color: var(--muted); }
+.banner { position: fixed; left: 0; right: 0; top: 60px; z-index: 6; display: none; padding: 10px 16px; background: #7f1d1d; color: #fff; text-align: center; }
+.banner.show { display: block; }
+.hover { position: fixed; left: 14px; bottom: 16px; z-index: 3; padding: 6px 10px; background: var(--panel); border-radius: 8px; font-size: 12px; color: var(--muted); pointer-events: none; display: none; }
+.hover.show { display: block; }
+.toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 9; max-width: min(560px, calc(100% - 28px)); padding: 10px 16px; border-radius: 10px; background: #111214; color: #fff; box-shadow: 0 8px 28px rgba(0, 0, 0, .45); border-left: 4px solid #5865f2; opacity: 0; pointer-events: none; transition: opacity .2s; }
+.toast.show { opacity: 1; }
+.toast.ok { border-left-color: var(--ok); }
+.toast.error { border-left-color: var(--red); }
+.toast.warn { border-left-color: var(--warn); }
+.help-btn { display: none; }
+@media (max-width: 760px) {
+  .bar { gap: 8px; padding: 8px 10px; padding-top: max(8px, env(safe-area-inset-top)); }
+  .who b { font-size: 15px; }
+  .count { padding: 3px 8px; font-size: 13px; }
+  .save { padding: 8px 14px; }
+  .tools { top: auto; bottom: 0; left: 0; right: 0; transform: none; flex-direction: row; justify-content: space-around; gap: 0; padding: 5px 2px; padding-bottom: max(5px, env(safe-area-inset-bottom)); border-radius: 0; border-width: 1px 0 0; }
+  .tool { width: auto; flex: 1; padding: 5px 0; font-size: 11px; }
+  .sep { width: 1px; height: auto; margin: 6px 1px; }
+  .help-btn { display: flex; }
+  .zoom { bottom: calc(76px + env(safe-area-inset-bottom)); right: 10px; }
+  .zoom button { width: 42px; height: 42px; }
+  .side { left: 10px; right: 10px; top: 62px; width: auto; max-height: calc(100% - 160px); display: none; }
+  .side.open { display: block; }
+  .toast { bottom: calc(84px + env(safe-area-inset-bottom)); }
+}
+@media (min-width: 761px) { .close { display: none; } }
+</style>
+</head>
+<body>
+<canvas id="map" aria-label="The map: draw your turf on it"></canvas>
+<header class="bar" id="bar">
+  <div class="who"><span class="dot" id="dot"></span><div><b id="name">Turf</b><small id="sub"></small></div></div>
+  <span class="count" id="count"></span>
+  <button class="save" id="save" disabled>Saved</button>
+</header>
+<div class="banner" id="banner" role="alert"></div>
+<nav class="tools" id="tools" aria-label="Tools">
+  <button class="tool" data-tool="draw" aria-pressed="true" title="Draw (D): draw around an area, and every block inside becomes your turf. Tap a block to add or remove it.">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 15.5C4.8 14.6 3 12.6 3 10.3 3 7 7 4.5 12 4.5s9 2.5 9 5.8-4 5.8-9 5.8c-1 0-2-.1-2.8-.3"/><path d="M9.2 15.8c-1.3.6-2 1.7-1.6 2.9.5 1.4 2.4 1.7 2.9.4"/><path d="M10.5 19.1c.2 1 0 1.8-.6 2.4"/></svg>Draw</button>
+  <button class="tool" data-tool="paint" aria-pressed="false" title="Paint (P): add blocks one at a time">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m14.6 11.4 6.3-6.3a2.1 2.1 0 0 0-3-3l-6.3 6.3"/><path d="M7.2 13.2c-2 0-3.6 1.6-3.6 3.6 0 1.4-.8 2.6-1.6 3.2 1 .6 2.4 1 3.6 1 2.9 0 5.2-2.3 5.2-5.2z"/><path d="m10.9 9.1 4 4"/></svg>Paint</button>
+  <button class="tool" data-tool="erase" aria-pressed="false" title="Erase (E): rub blocks out">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20H8.5l-5-5a2 2 0 0 1 0-2.8l9.3-9.3a2 2 0 0 1 2.8 0l5.2 5.2a2 2 0 0 1 0 2.8L12 19.7"/><path d="m6 10 8 8"/></svg>Erase</button>
+  <button class="tool" data-tool="move" aria-pressed="false" title="Move (M): drag the map. You can also drag with two fingers or the right mouse button.">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-4 0v4"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.9-6-2.4l-3.6-3.6a2 2 0 0 1 2.8-2.8L7 15"/></svg>Move</button>
+  <div class="sep"></div>
+  <button class="tool" id="size" title="Brush size for Paint and Erase (S)">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect id="sizeSmall" x="8.5" y="8.5" width="7" height="7" rx="1"/><rect id="sizeBig" x="3.5" y="3.5" width="17" height="17" rx="1.5" hidden/></svg><span id="sizeText">1×1</span></button>
+  <button class="tool" id="undo" title="Undo (Ctrl+Z)" disabled>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>Undo</button>
+  <button class="tool" id="clear" title="Clear: let go of every block (press Save to keep it)" disabled>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="m19 6-1 14H6L5 6"/></svg>Clear</button>
+  <button class="tool help-btn" id="helpBtn" title="Help and the gangs on the map">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.6 9a2.5 2.5 0 1 1 3.4 2.3c-.6.3-1 .9-1 1.6v.4"/><path d="M12 17h.01"/></svg>Help</button>
+</nav>
+<aside class="side" id="side" aria-label="Help">
+  <button class="close" id="closeSide" aria-label="Close">×</button>
+  <h2>How to draw</h2>
+  <p><b>Draw</b> around the area you want: every block inside becomes your turf. Tap a block to add it or take it away.</p>
+  <p><b>Paint</b> adds blocks one at a time and <b>Erase</b> rubs them out. Move the map with <b>Move</b>, two fingers or the right mouse button, and zoom with the mouse wheel, a pinch or + and −.</p>
+  <p id="rules"></p>
+  <h2>On the map</h2>
+  <ul id="legend"></ul>
+  <p class="foot" id="foot"></p>
+</aside>
+<div class="zoom">
+  <button id="zin" title="Zoom in (+)" aria-label="Zoom in">+</button>
+  <button id="zout" title="Zoom out (−)" aria-label="Zoom out">−</button>
+  <button id="zfit" title="Back to your turf" aria-label="Back to your turf"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></button>
+</div>
+<div class="hover" id="hover"></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<noscript><div class="banner show">This page needs JavaScript to draw on the map.</div></noscript>
+<script type="application/json" id="state">__STATE__</script>
+<script nonce="__NONCE__">
+(() => {
+  'use strict';
+  const S = JSON.parse(document.getElementById('state').textContent);
+  const M = S.map;
+  const G = M.grid;
+  const $ = (id) => document.getElementById(id);
+  const cv = $('map');
+  const ctx = cv.getContext('2d');
+  const OCEAN = '#0fa8d2';
+  const MAX_SCALE = 2.5; // screen pixels per zoom 7 pixel, zoomed in all the way
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+  // ── Where things are: game metres ↔ the map (zoom 7 pixels, "world") ↔ the screen ──
+  const gx2w = (x) => M.a * x + M.b;
+  const gy2w = (y) => M.c - M.d * y;
+  const w2gx = (wx) => (wx - M.b) / M.a;
+  const w2gy = (wy) => (M.c - wy) / M.d;
+  const colX = (c) => gx2w(G.x + c * G.cell);
+  const rowY = (r) => gy2w(G.y - r * G.cell);
+  const key = (c, r) => `${c},${r}`;
+  const parse = (k) => {
+    const i = k.indexOf(',');
+    return [Number(k.slice(0, i)), Number(k.slice(i + 1))];
+  };
+  const onGrid = (c, r) => c >= 0 && r >= 0 && c < G.cols && r < G.rows;
+  /** The block at a point on the map: [column, row], or null off the grid */
+  const cellAt = (wx, wy) => {
+    const c = Math.floor((w2gx(wx) - G.x) / G.cell);
+    const r = Math.floor((G.y - w2gy(wy)) / G.cell);
+    return onGrid(c, r) ? [c, r] : null;
+  };
+
+  let W = 0;
+  let H = 0;
+  let dpr = 1;
+  const view = { s: 0.1, x: M.size / 2, y: M.size / 2 }; // scale (screen px per world px) and the world point in the middle
+  const toWorld = (px, py) => [view.x + (px - W / 2) / view.s, view.y + (py - H / 2) / view.s];
+  const toScreen = (wx, wy) => [(wx - view.x) * view.s + W / 2, (wy - view.y) * view.s + H / 2];
+  const blockPx = () => G.cell * M.a * view.s; // a block's width on the screen
+
+  // ── The turf ──
+  let mine = new Set(S.mine); // the blocks drawn now
+  let base = new Set(S.mine); // the blocks saved (what the drawing started from)
+  let others = []; // other gangs: { name, color, cells, shape }
+  const owner = new Map(); // block -> index in others
+  const undoStack = [];
+  let saving = false;
+  let blocked = null; // why saving is off (the link expired, not the leader any more…)
+  let tool = 'draw';
+  let big = false;
+  let wasOver = false;
+
+  const hexA = (hex, a) => {
+    const n = parseInt(String(hex).slice(1), 16) || 0;
+    return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+  };
+
+  /** Paths for some blocks (in world units): the fill, the outline, and where to write a name */
+  function shapeOf(cells) {
+    const fill = new Path2D();
+    const edge = new Path2D();
+    for (const k of cells) {
+      const [c, r] = parse(k);
+      const x0 = colX(c); const x1 = colX(c + 1); const y0 = rowY(r); const y1 = rowY(r + 1);
+      fill.rect(x0, y0, x1 - x0, y1 - y0);
+      if (!cells.has(key(c, r - 1))) { edge.moveTo(x0, y0); edge.lineTo(x1, y0); }
+      if (!cells.has(key(c, r + 1))) { edge.moveTo(x0, y1); edge.lineTo(x1, y1); }
+      if (!cells.has(key(c - 1, r))) { edge.moveTo(x0, y0); edge.lineTo(x0, y1); }
+      if (!cells.has(key(c + 1, r))) { edge.moveTo(x1, y0); edge.lineTo(x1, y1); }
+    }
+    return { fill, edge, labels: labelSpots(cells) };
+  }
+  /** The middle of each patch of blocks that touch (the biggest, and any of 3 blocks or more) */
+  function labelSpots(cells) {
+    const left = new Set(cells);
+    const out = [];
+    while (left.size) {
+      const start = left.values().next().value;
+      left.delete(start);
+      const patch = [start];
+      for (let i = 0; i < patch.length; i++) {
+        const [c, r] = parse(patch[i]);
+        for (const n of [key(c - 1, r), key(c + 1, r), key(c, r - 1), key(c, r + 1)]) {
+          if (left.has(n)) { left.delete(n); patch.push(n); }
+        }
+      }
+      let sc = 0; let sr = 0; let c0 = Infinity; let c1 = -Infinity;
+      for (const k of patch) {
+        const [c, r] = parse(k);
+        sc += c + 0.5; sr += r + 0.5;
+        c0 = Math.min(c0, c); c1 = Math.max(c1, c + 1);
+      }
+      out.push({
+        n: patch.length, x: gx2w(G.x + (sc / patch.length) * G.cell), y: gy2w(G.y - (sr / patch.length) * G.cell), w: (c1 - c0) * G.cell * M.a,
+      });
+    }
+    out.sort((a, b) => b.n - a.n);
+    return out.filter((p, i) => i === 0 || p.n >= 3);
+  }
+  let mineShape = shapeOf(mine);
+
+  function setOthers(list) {
+    owner.clear();
+    others = (list || []).map((o, i) => {
+      const cells = new Set(o.cells);
+      for (const k of cells) if (!owner.has(k)) owner.set(k, i);
+      return {
+        name: String(o.name), color: /^#[0-9a-f]{6}$/i.test(o.color) ? o.color : '#888888', cells, shape: shapeOf(cells),
+      };
+    });
+    hatches.clear();
+    renderLegend();
+  }
+
+  // ── Drawing the map ──
+  const tileCache = new Map(); // "z/x/y" -> { img, state: 0 loading | 1 there | 2 none, at }
+  let loading = 0;
+  const levelFor = () => clamp(Math.ceil(7 + Math.log2(view.s * dpr) - 0.35), 4, 7);
+  function startTile(k) {
+    const t = { img: new Image(), state: 0, at: performance.now() };
+    tileCache.set(k, t);
+    loading += 1;
+    t.img.decoding = 'async';
+    t.img.onload = () => { t.state = 1; loading -= 1; redraw(); };
+    t.img.onerror = () => { t.state = 2; t.at = performance.now(); loading -= 1; redraw(); };
+    t.img.src = `/turf/tiles/${k}.png?t=${encodeURIComponent(S.token)}`;
+  }
+  function forgetTiles() {
+    if (tileCache.size < 280) return;
+    const old = [...tileCache.entries()].filter(([k, t]) => t.state !== 0 && !k.startsWith('4/')).sort((a, b) => a[1].at - b[1].at);
+    for (const [k] of old.slice(0, tileCache.size - 220)) tileCache.delete(k);
+  }
+  function drawTiles() {
+    const L = levelFor();
+    const [x0, y0] = toWorld(0, 0);
+    const [x1, y1] = toWorld(W, H);
+    const want = [];
+    const now = performance.now();
+    const seam = 0.6 / (view.s * dpr);
+    for (let z = 4; z <= L; z++) {
+      const size = 256 * 2 ** (7 - z);
+      const n = M.tiles[z];
+      const ax = clamp(Math.floor(x0 / size), 0, n - 1); const bx = clamp(Math.floor(x1 / size), 0, n - 1);
+      const ay = clamp(Math.floor(y0 / size), 0, n - 1); const by = clamp(Math.floor(y1 / size), 0, n - 1);
+      for (let ty = ay; ty <= by; ty++) {
+        for (let tx = ax; tx <= bx; tx++) {
+          const k = `${z}/${tx}/${ty}`;
+          const t = tileCache.get(k);
+          if (t && t.state === 1) {
+            t.at = now;
+            ctx.drawImage(t.img, tx * size, ty * size, size + seam, size + seam);
+          } else if ((z === L || z === 4) && (!t || (t.state === 2 && now - t.at > 60_000))) {
+            const d = Math.hypot((tx + 0.5) * size - view.x, (ty + 0.5) * size - view.y);
+            want.push([k, z === 4 ? -1 : d]);
+          }
+        }
+      }
+    }
+    want.sort((a, b) => a[1] - b[1]);
+    for (const [k] of want) {
+      if (loading >= 6) break;
+      startTile(k);
+    }
+    forgetTiles();
+  }
+
+  function drawGrid(alpha) {
+    const [x0, y0] = toWorld(0, 0);
+    const [x1, y1] = toWorld(W, H);
+    const c0 = clamp(Math.floor((w2gx(x0) - G.x) / G.cell), 0, G.cols); const c1 = clamp(Math.ceil((w2gx(x1) - G.x) / G.cell), 0, G.cols);
+    const r0 = clamp(Math.floor((G.y - w2gy(y0)) / G.cell), 0, G.rows); const r1 = clamp(Math.ceil((G.y - w2gy(y1)) / G.cell), 0, G.rows);
+    const p = new Path2D();
+    for (let c = c0; c <= c1; c++) { p.moveTo(colX(c), rowY(r0)); p.lineTo(colX(c), rowY(r1)); }
+    for (let r = r0; r <= r1; r++) { p.moveTo(colX(c0), rowY(r)); p.lineTo(colX(c1), rowY(r)); }
+    ctx.lineWidth = 1 / view.s;
+    ctx.strokeStyle = `rgba(20,22,28,${alpha})`;
+    ctx.stroke(p);
+  }
+
+  const hatches = new Map(); // colour -> pattern of stripes ("another gang's")
+  function hatch(color) {
+    let p = hatches.get(color);
+    if (p === undefined) {
+      const n = Math.max(6, Math.round(9 * dpr));
+      const t = document.createElement('canvas');
+      t.width = n; t.height = n;
+      const g = t.getContext('2d');
+      g.strokeStyle = hexA(color, 0.9);
+      g.lineWidth = 1.7 * dpr;
+      g.beginPath();
+      g.moveTo(-1, n + 1); g.lineTo(n + 1, -1);
+      g.moveTo(-2, 2); g.lineTo(2, -2);
+      g.moveTo(n - 2, n + 2); g.lineTo(n + 2, n - 2);
+      g.stroke();
+      p = ctx.createPattern(t, 'repeat');
+      if (p && typeof p.setTransform !== 'function') p = null;
+      hatches.set(color, p);
+    }
+    if (p) p.setTransform(new DOMMatrix().scale(1 / (view.s * dpr)));
+    return p;
+  }
+
+  function outlineCells(list, color) {
+    const p = new Path2D();
+    for (const [c, r] of list) p.rect(colX(c), rowY(r), colX(c + 1) - colX(c), rowY(r + 1) - rowY(r));
+    ctx.lineWidth = 2 / view.s;
+    ctx.strokeStyle = color;
+    ctx.stroke(p);
+  }
+
+  let frame = 0;
+  const redraw = () => { if (!frame) frame = requestAnimationFrame(draw); };
+  function draw() {
+    frame = 0;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = OCEAN;
+    ctx.fillRect(0, 0, cv.width, cv.height);
+    const s = view.s * dpr;
+    ctx.setTransform(s, 0, 0, s, dpr * (W / 2 - view.x * view.s), dpr * (H / 2 - view.y * view.s)); // world units from here
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, M.content || M.size, M.content || M.size); // past the map's edge the tiles are black
+    ctx.clip();
+    drawTiles();
+    ctx.restore();
+    const px = blockPx();
+    if (px >= 11) drawGrid(Math.min(0.26, 0.07 + (px - 11) / 160));
+    for (const o of others) {
+      ctx.fillStyle = hexA(o.color, 0.16);
+      ctx.fill(o.shape.fill);
+      const pat = hatch(o.color);
+      if (pat) { ctx.fillStyle = pat; ctx.fill(o.shape.fill); }
+      ctx.lineWidth = 2 / view.s;
+      ctx.strokeStyle = o.color;
+      ctx.stroke(o.shape.edge);
+    }
+    ctx.fillStyle = hexA(S.color, 0.45);
+    ctx.fill(mineShape.fill);
+    ctx.lineWidth = 4.5 / view.s;
+    ctx.strokeStyle = 'rgba(0,0,0,.55)';
+    ctx.stroke(mineShape.edge);
+    ctx.lineWidth = 2.5 / view.s;
+    ctx.strokeStyle = S.color;
+    ctx.stroke(mineShape.edge);
+    if (stroke && stroke.type === 'lasso' && stroke.pts.length > 1) {
+      const p = new Path2D();
+      p.moveTo(stroke.pts[0][0], stroke.pts[0][1]);
+      for (const q of stroke.pts) p.lineTo(q[0], q[1]);
+      p.closePath();
+      ctx.fillStyle = hexA(S.color, 0.25);
+      ctx.fill(p);
+      ctx.setLineDash([7 / view.s, 5 / view.s]);
+      ctx.lineWidth = 2 / view.s;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke(p);
+      ctx.setLineDash([]);
+    }
+    if (hoverCells.length && (!stroke || stroke.type === 'brush')) outlineCells(hoverCells, tool === 'erase' ? '#fca5a5' : '#ffffff');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); // screen pixels: the names
+    drawLabels();
+  }
+
+  function drawLabels() {
+    const px = blockPx();
+    const used = [];
+    const free = (x, y, w, h) => {
+      if (used.some((u) => x < u.x + u.w && u.x < x + w && y < u.y + u.h && u.y < y + h)) return false;
+      used.push({
+        x, y, w, h,
+      });
+      return true;
+    };
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    const write = (text, sx, sy, size, weight, fill) => {
+      ctx.font = `${weight} ${size}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+      const w = ctx.measureText(text).width;
+      if (sx + w / 2 < 0 || sx - w / 2 > W || sy < -20 || sy > H + 20) return;
+      if (!free(sx - w / 2 - 3, sy - size / 2 - 2, w + 6, size + 4)) return;
+      ctx.lineWidth = Math.max(3, size / 3.2);
+      ctx.strokeStyle = 'rgba(0,0,0,.78)';
+      ctx.strokeText(text, sx, sy);
+      ctx.fillStyle = fill;
+      ctx.fillText(text, sx, sy);
+    };
+    const gang = (text, spots) => {
+      for (const l of spots) {
+        const [sx, sy] = toScreen(l.x, l.y);
+        write(text, sx, sy, clamp((l.w * view.s) / 5, 11, 17), 700, '#ffffff');
+      }
+    };
+    if (mine.size) gang(S.kind === 'app' ? `${S.name} (picked)` : S.name, mineShape.labels);
+    for (const o of others) gang(o.name, o.shape.labels);
+    if (px < 45) {
+      for (const p of M.places) {
+        if (!p.big && px < 16) continue;
+        const [sx, sy] = toScreen(gx2w(p.x), gy2w(p.y));
+        write(p.name, sx, sy, 12, 600, '#fff3c4');
+      }
+    }
+  }
+
+  // ── The screen ──
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    cv.width = Math.round(W * dpr);
+    cv.height = Math.round(H * dpr);
+    hatches.clear();
+    $('banner').style.top = `${$('bar').offsetHeight}px`;
+    redraw();
+  }
+  const minScale = () => (Math.min(W, H) / M.size) * 0.85;
+  function clampView() {
+    view.s = clamp(view.s, minScale(), MAX_SCALE);
+    view.x = clamp(view.x, 0, M.size);
+    view.y = clamp(view.y, 0, M.size);
+  }
+  function zoomAt(px, py, factor) {
+    const [wx, wy] = toWorld(px, py);
+    view.s = clamp(view.s * factor, minScale(), MAX_SCALE);
+    view.x = wx - (px - W / 2) / view.s;
+    view.y = wy - (py - H / 2) / view.s;
+    clampView();
+    redraw();
+  }
+  /** The part of the screen the panels leave free */
+  function freeArea() {
+    const wide = W > 760;
+    const bar = $('bar').getBoundingClientRect();
+    const tools = $('tools').getBoundingClientRect();
+    const side = $('side');
+    const sideOpen = wide && getComputedStyle(side).display !== 'none';
+    const l = wide ? tools.right + 12 : 12;
+    const r = sideOpen ? W - side.getBoundingClientRect().left + 12 : 64;
+    const t = bar.bottom + 12;
+    const b = wide ? 16 : H - tools.top + 12;
+    return {
+      l, r, t, b, w: Math.max(80, W - l - r), h: Math.max(80, H - t - b),
+    };
+  }
+  /** Shows the world box x0,y0 – x1,y1 in the free part of the screen */
+  function fitBox(x0, y0, x1, y1) {
+    const a = freeArea();
+    view.s = clamp(Math.min(a.w / Math.max(1, x1 - x0), a.h / Math.max(1, y1 - y0)), minScale(), MAX_SCALE);
+    view.x = (x0 + x1) / 2 - (a.l + a.w / 2 - W / 2) / view.s;
+    view.y = (y0 + y1) / 2 - (a.t + a.h / 2 - H / 2) / view.s;
+    clampView();
+    redraw();
+  }
+  function fitCells(cells, minMetres = 1800) {
+    if (!cells.size) { // Los Santos
+      const x = gx2w(-75); const y = gy2w(-1125); const half = (4200 * M.a) / 2;
+      fitBox(x - half, y - half, x + half, y + half);
+      return;
+    }
+    let c0 = Infinity; let c1 = -Infinity; let r0 = Infinity; let r1 = -Infinity;
+    for (const k of cells) {
+      const [c, r] = parse(k);
+      c0 = Math.min(c0, c); c1 = Math.max(c1, c + 1); r0 = Math.min(r0, r); r1 = Math.max(r1, r + 1);
+    }
+    let x0 = colX(c0); let x1 = colX(c1); let y0 = rowY(r0); let y1 = rowY(r1);
+    const min = minMetres * M.a;
+    if (x1 - x0 < min) { const m = (x0 + x1) / 2; x0 = m - min / 2; x1 = m + min / 2; }
+    if (y1 - y0 < min) { const m = (y0 + y1) / 2; y0 = m - min / 2; y1 = m + min / 2; }
+    const pad = (x1 - x0) * 0.08;
+    fitBox(x0 - pad, y0 - pad, x1 + pad, y1 + pad);
+  }
+
+  // ── Changing the turf ──
+  const isDirty = () => mine.size !== base.size || [...mine].some((k) => !base.has(k));
+  const editable = () => !blocked && Date.now() < S.expires;
+  const overLimit = () => !!S.limit && mine.size > S.limit && [...mine].some((k) => !base.has(k));
+  function pushUndo(before) {
+    undoStack.push([...before]);
+    if (undoStack.length > 100) undoStack.shift();
+  }
+  /** After the turf changed: the shapes, the buttons, the draft; note: something to say about it (with the limit, if it's past it now) */
+  function afterChange(note = null) {
+    mineShape = shapeOf(mine);
+    updateUi();
+    saveDraft();
+    redraw();
+    const over = overLimit();
+    const say = note ? [note] : [];
+    if (over && !wasOver) say.push(`Too many blocks: ${S.kind === 'gang' && S.mode !== 's' ? 'your gang' : 'a gang'} can hold ${S.limit}, and this has ${mine.size}. Rub some out with Erase (or Undo) before you save.`);
+    if (say.length) toast(say.join(' '), 'warn', 4500 + 2500 * say.length);
+    wasOver = over;
+  }
+  function undo() {
+    if (!undoStack.length || stroke) return;
+    mine = new Set(undoStack.pop());
+    afterChange();
+  }
+  function clearAll() {
+    if (!mine.size || !editable()) return;
+    pushUndo(mine);
+    mine = new Set();
+    afterChange();
+    toast('Cleared. Press Save to let every block go, or Undo.', 'info');
+  }
+  function tapAt(px, py) {
+    const cell = cellAt(...toWorld(px, py));
+    if (!cell) return;
+    const k = key(cell[0], cell[1]);
+    if (owner.has(k) && !mine.has(k)) {
+      toast(`That block is ${others[owner.get(k)].name}'s.`, 'warn');
+      return;
+    }
+    pushUndo(mine);
+    if (mine.has(k)) mine.delete(k);
+    else mine.add(k);
+    afterChange();
+  }
+  /** Is x, y inside the outline (nonzero: an outline that crosses itself at the end still counts) */
+  function inside(poly, x, y) {
+    let w = 0;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const [x1, y1] = poly[j];
+      const [x2, y2] = poly[i];
+      const side = (x2 - x1) * (y - y1) - (x - x1) * (y2 - y1);
+      if (y1 <= y) { if (y2 > y && side > 0) w += 1; } else if (y2 <= y && side < 0) w -= 1;
+    }
+    return w !== 0;
+  }
+  /** An outline drawn: every block whose middle is inside it becomes yours (other gangs' stay theirs) */
+  function fillOutline(pts) {
+    const poly = pts.map(([wx, wy]) => [(w2gx(wx) - G.x) / G.cell, (G.y - w2gy(wy)) / G.cell]); // in blocks
+    let c0 = Infinity; let c1 = -Infinity; let r0 = Infinity; let r1 = -Infinity;
+    for (const [c, r] of poly) { c0 = Math.min(c0, c); c1 = Math.max(c1, c); r0 = Math.min(r0, r); r1 = Math.max(r1, r); }
+    const found = [];
+    for (let r = Math.max(0, Math.floor(r0)); r <= Math.min(G.rows - 1, Math.floor(r1)); r++) {
+      for (let c = Math.max(0, Math.floor(c0)); c <= Math.min(G.cols - 1, Math.floor(c1)); c++) {
+        if (inside(poly, c + 0.5, r + 0.5)) found.push(key(c, r));
+      }
+    }
+    if (!found.length) { // a small loop inside one block: that block
+      const c = Math.floor(poly.reduce((n, p) => n + p[0], 0) / poly.length);
+      const r = Math.floor(poly.reduce((n, p) => n + p[1], 0) / poly.length);
+      if (onGrid(c, r)) found.push(key(c, r));
+    }
+    const before = new Set(mine);
+    let added = 0;
+    let theirs = 0;
+    for (const k of found) {
+      if (mine.has(k)) continue;
+      if (owner.has(k)) { theirs += 1; continue; }
+      mine.add(k);
+      added += 1;
+    }
+    const note = theirs ? `${plural(theirs, 'block')} in there ${theirs === 1 ? 'is' : 'are'} another gang's, so ${theirs === 1 ? 'it was' : 'they were'} left out.` : null;
+    if (added) {
+      pushUndo(before);
+      afterChange(note);
+    } else if (note) toast(note, 'warn');
+    else if (found.length) toast(found.length === 1 ? 'That block is yours already.' : 'Those blocks are yours already.', 'info');
+  }
+  function brushAt(px, py) {
+    const cell = cellAt(...toWorld(px, py));
+    if (!cell) return;
+    const n = big ? 1 : 0;
+    let changed = false;
+    for (let dr = -n; dr <= n; dr++) {
+      for (let dc = -n; dc <= n; dc++) {
+        const c = cell[0] + dc; const r = cell[1] + dr;
+        if (!onGrid(c, r)) continue;
+        const k = key(c, r);
+        if (stroke.add) {
+          if (mine.has(k)) continue;
+          if (owner.has(k)) {
+            if (!stroke.warned) { stroke.warned = true; toast('Striped blocks are other gangs\': you can\'t take them.', 'warn'); }
+            continue;
+          }
+          mine.add(k);
+          changed = true;
+        } else if (mine.delete(k)) changed = true;
+      }
+    }
+    if (changed) {
+      stroke.changed = true;
+      mineShape = shapeOf(mine);
+      updateUi();
+      redraw();
+    }
+  }
+
+  // ── Mouse, touch and pen ──
+  let stroke = null; // what the pointer is doing: lasso, brush, pan, pinch, or wait (fingers lifting after a pinch)
+  const pointers = new Map();
+  let spaceDown = false;
+  let hoverCells = [];
+  let warnedLocked = false;
+
+  function hoverAt(px, py) {
+    const cell = cellAt(...toWorld(px, py));
+    const hover = $('hover');
+    const was = hoverCells;
+    hoverCells = [];
+    if (cell && (tool === 'paint' || tool === 'erase') && editable()) {
+      const n = big ? 1 : 0;
+      for (let dr = -n; dr <= n; dr++) for (let dc = -n; dc <= n; dc++) if (onGrid(cell[0] + dc, cell[1] + dr)) hoverCells.push([cell[0] + dc, cell[1] + dr]);
+    }
+    if (was.length || hoverCells.length) redraw();
+    if (!cell) { hover.classList.remove('show'); return; }
+    const k = key(cell[0], cell[1]);
+    const near = nearestPlace(G.x + (cell[0] + 0.5) * G.cell, G.y - (cell[1] + 0.5) * G.cell);
+    const who = mine.has(k) ? (S.kind === 'app' ? 'Picked' : 'Your turf') : owner.has(k) ? `${others[owner.get(k)].name}'s` : 'Free';
+    hover.textContent = `${who}${near ? ` • near ${near}` : ''}`;
+    hover.classList.add('show');
+  }
+  function nearestPlace(x, y) {
+    let best = null;
+    let far = 1600;
+    for (const p of M.places) {
+      const d = Math.hypot(p.x - x, p.y - y);
+      if (d < far) { far = d; best = p.name; }
+    }
+    return best;
+  }
+  function startPinch() {
+    const [a, b] = [...pointers.values()];
+    stroke = {
+      type: 'pinch', d: Math.hypot(a.x - b.x, a.y - b.y) || 1, mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2,
+    };
+  }
+  function cancelStroke() {
+    if (stroke && stroke.type === 'brush' && stroke.changed) {
+      mine = stroke.before;
+      mineShape = shapeOf(mine);
+      updateUi();
+    }
+    stroke = null;
+    cv.classList.remove('panning');
+    redraw();
+  }
+
+  cv.addEventListener('pointerdown', (ev) => {
+    if (ev.pointerType === 'mouse' && ev.button > 2) return;
+    try { cv.setPointerCapture(ev.pointerId); } catch { /* fine */ }
+    pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (pointers.size >= 2) { // two fingers: move and zoom the map (what the first one started is undone)
+      if (stroke && stroke.type !== 'pinch') cancelStroke();
+      if (pointers.size === 2) startPinch();
+      return;
+    }
+    let pan = tool === 'move' || ev.button === 1 || ev.button === 2 || spaceDown;
+    if (!pan && !editable()) {
+      if (!warnedLocked) { warnedLocked = true; toast(blocked || 'This link has expired: press Draw turf in Discord for a new one.', 'error', 8000); }
+      pan = true;
+    }
+    if (pan) {
+      stroke = {
+        type: 'pan', id: ev.pointerId, x: ev.clientX, y: ev.clientY,
+      };
+      cv.classList.add('panning');
+      return;
+    }
+    if (tool === 'draw') {
+      stroke = {
+        type: 'lasso', id: ev.pointerId, pts: [toWorld(ev.clientX, ev.clientY)], travel: 0, lx: ev.clientX, ly: ev.clientY,
+      };
+    } else {
+      stroke = {
+        type: 'brush', id: ev.pointerId, add: tool === 'paint', before: new Set(mine), changed: false, warned: false, lx: ev.clientX, ly: ev.clientY,
+      };
+      brushAt(ev.clientX, ev.clientY);
+    }
+    redraw();
+  });
+
+  cv.addEventListener('pointermove', (ev) => {
+    const p = pointers.get(ev.pointerId);
+    if (p) { p.x = ev.clientX; p.y = ev.clientY; }
+    if (!stroke) { if (ev.pointerType === 'mouse') hoverAt(ev.clientX, ev.clientY); return; }
+    if (stroke.type === 'pinch') {
+      if (pointers.size < 2) return;
+      const [a, b] = [...pointers.values()];
+      const d = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+      const mx = (a.x + b.x) / 2; const my = (a.y + b.y) / 2;
+      view.x -= (mx - stroke.mx) / view.s;
+      view.y -= (my - stroke.my) / view.s;
+      zoomAt(mx, my, d / stroke.d);
+      Object.assign(stroke, { d, mx, my });
+      return;
+    }
+    if (stroke.type === 'wait' || stroke.id !== ev.pointerId) return;
+    if (stroke.type === 'pan') {
+      view.x -= (ev.clientX - stroke.x) / view.s;
+      view.y -= (ev.clientY - stroke.y) / view.s;
+      stroke.x = ev.clientX;
+      stroke.y = ev.clientY;
+      clampView();
+      redraw();
+      return;
+    }
+    const d = Math.hypot(ev.clientX - stroke.lx, ev.clientY - stroke.ly);
+    if (stroke.type === 'lasso') {
+      if (d >= 3) {
+        stroke.travel += d;
+        stroke.lx = ev.clientX;
+        stroke.ly = ev.clientY;
+        stroke.pts.push(toWorld(ev.clientX, ev.clientY));
+        redraw();
+      }
+      return;
+    }
+    const step = Math.max(2, blockPx() / 3); // every block between the last point and this one
+    const n = Math.ceil(d / step);
+    for (let i = 1; i <= n; i++) brushAt(stroke.lx + ((ev.clientX - stroke.lx) * i) / n, stroke.ly + ((ev.clientY - stroke.ly) * i) / n);
+    stroke.lx = ev.clientX;
+    stroke.ly = ev.clientY;
+    if (ev.pointerType === 'mouse') hoverAt(ev.clientX, ev.clientY);
+  });
+
+  function pointerEnd(ev) {
+    pointers.delete(ev.pointerId);
+    if (!stroke) return;
+    if (stroke.type === 'pinch' || stroke.type === 'wait') {
+      stroke = pointers.size ? { type: 'wait' } : null;
+      return;
+    }
+    if (stroke.id !== ev.pointerId) return;
+    if (ev.type === 'pointercancel') { cancelStroke(); return; }
+    const s = stroke;
+    stroke = null;
+    cv.classList.remove('panning');
+    if (s.type === 'lasso') {
+      if (s.travel < 8) tapAt(ev.clientX, ev.clientY);
+      else fillOutline(s.pts);
+    } else if (s.type === 'brush' && s.changed) {
+      pushUndo(s.before);
+      afterChange();
+    }
+    redraw();
+  }
+  cv.addEventListener('pointerup', pointerEnd);
+  cv.addEventListener('pointercancel', pointerEnd);
+  cv.addEventListener('pointerleave', (ev) => {
+    if (ev.pointerType === 'mouse' && !stroke) { hoverCells = []; $('hover').classList.remove('show'); redraw(); }
+  });
+  cv.addEventListener('contextmenu', (ev) => ev.preventDefault());
+  cv.addEventListener('wheel', (ev) => {
+    ev.preventDefault();
+    const d = ev.deltaMode === 1 ? ev.deltaY * 32 : ev.deltaMode === 2 ? ev.deltaY * H : ev.deltaY;
+    zoomAt(ev.clientX, ev.clientY, Math.exp(-d * (ev.ctrlKey ? 0.01 : 0.0016)));
+  }, { passive: false });
+  document.addEventListener('gesturestart', (ev) => ev.preventDefault()); // Safari's own pinch zoom
+
+  // ── Buttons and keys ──
+  function setTool(t) {
+    tool = t;
+    for (const b of document.querySelectorAll('.tool[data-tool]')) b.setAttribute('aria-pressed', String(b.dataset.tool === t));
+    cv.classList.toggle('pan', t === 'move' || spaceDown);
+    hoverCells = [];
+    redraw();
+  }
+  function toggleSize() {
+    big = !big;
+    $('sizeSmall').toggleAttribute('hidden', big);
+    $('sizeBig').toggleAttribute('hidden', !big);
+    $('sizeText').textContent = big ? '3×3' : '1×1';
+    if (tool !== 'paint' && tool !== 'erase') setTool('paint');
+  }
+  for (const b of document.querySelectorAll('.tool[data-tool]')) b.addEventListener('click', () => setTool(b.dataset.tool));
+  $('size').addEventListener('click', toggleSize);
+  $('undo').addEventListener('click', undo);
+  $('clear').addEventListener('click', clearAll);
+  $('save').addEventListener('click', () => save());
+  $('zin').addEventListener('click', () => zoomAt(W / 2, H / 2, 1.5));
+  $('zout').addEventListener('click', () => zoomAt(W / 2, H / 2, 1 / 1.5));
+  $('zfit').addEventListener('click', () => fitCells(mine));
+  $('helpBtn').addEventListener('click', () => $('side').classList.toggle('open'));
+  $('closeSide').addEventListener('click', () => $('side').classList.remove('open'));
+  window.addEventListener('keydown', (ev) => {
+    const k = ev.key.toLowerCase();
+    if ((ev.ctrlKey || ev.metaKey) && k === 'z') { ev.preventDefault(); undo(); return; }
+    if ((ev.ctrlKey || ev.metaKey) && k === 's') { ev.preventDefault(); save(); return; }
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (k === ' ') { spaceDown = true; cv.classList.add('pan'); ev.preventDefault(); return; }
+    const tools = {
+      d: 'draw', l: 'draw', p: 'paint', b: 'paint', e: 'erase', m: 'move', h: 'move',
+    };
+    if (tools[k]) setTool(tools[k]);
+    else if (k === 's') toggleSize();
+    else if (k === '+' || k === '=') zoomAt(W / 2, H / 2, 1.5);
+    else if (k === '-' || k === '_') zoomAt(W / 2, H / 2, 1 / 1.5);
+    else if (k === 'escape' && stroke && stroke.type === 'lasso') { stroke = null; redraw(); }
+  });
+  window.addEventListener('keyup', (ev) => {
+    if (ev.key === ' ') { spaceDown = false; cv.classList.toggle('pan', tool === 'move'); }
+  });
+  window.addEventListener('resize', resize);
+
+  // ── What the page says ──
+  let toastTimer = 0;
+  function toast(text, kind = 'info', ms = 4500) {
+    const t = $('toast');
+    t.textContent = text;
+    t.className = `toast show ${kind}`;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove('show'), ms);
+  }
+  function setBlocked(text) {
+    if (blocked === text) return;
+    blocked = text;
+    const b = $('banner');
+    b.textContent = text;
+    b.classList.add('show');
+    updateUi();
+  }
+  const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  let mineCount = null;
+  function renderLegend() {
+    const ul = $('legend');
+    ul.replaceChildren();
+    const item = (color, name, n, striped, onClick) => {
+      const li = document.createElement('li');
+      const sw = document.createElement('span');
+      sw.className = 'swatch';
+      sw.style.background = striped ? `repeating-linear-gradient(135deg, ${color} 0 2px, ${hexA(color, 0.18)} 2px 6px)` : color;
+      const nm = document.createElement('span');
+      nm.className = 'nm';
+      nm.textContent = name;
+      const count = document.createElement('span');
+      count.className = 'n';
+      count.textContent = plural(n, 'block');
+      li.append(sw, nm, count);
+      li.title = 'Show it on the map';
+      li.addEventListener('click', () => { onClick(); $('side').classList.remove('open'); });
+      ul.append(li);
+      return count;
+    };
+    mineCount = item(S.color, S.kind === 'app' ? 'Your picks' : S.mode === 's' ? S.name : 'Your turf', mine.size, false, () => fitCells(mine));
+    for (const o of others) item(o.color, o.name, o.cells.size, true, () => fitCells(o.cells, 1200));
+    if (!others.length) {
+      const li = document.createElement('li');
+      li.className = 'none';
+      li.textContent = 'No other gang holds any blocks yet.';
+      ul.append(li);
+    }
+  }
+  function updateUi() {
+    const n = mine.size;
+    const over = overLimit();
+    const dirty = isDirty();
+    const count = $('count');
+    count.textContent = S.limit ? `${n}/${S.limit} blocks` : plural(n, 'block');
+    count.classList.toggle('over', over || (!!S.limit && n > S.limit));
+    const save = $('save');
+    save.disabled = saving || !dirty || over || !editable();
+    save.textContent = saving ? 'Saving…' : over ? 'Too many' : dirty ? 'Save' : 'Saved';
+    save.title = over ? `Too many blocks: a gang can hold ${S.limit}` : dirty ? 'Save your turf (Ctrl+S)' : 'Nothing to save';
+    $('undo').disabled = !undoStack.length;
+    $('clear').disabled = !n || !editable();
+    if (mineCount) mineCount.textContent = plural(n, 'block');
+  }
+  function renderText() {
+    document.title = `${S.name}: draw your turf`;
+    $('name').textContent = S.name;
+    $('dot').style.background = S.color;
+    $('sub').textContent = S.kind === 'app' ? 'Gang application: the turf you want' : S.mode === 's' ? 'Faction staff: changing this gang\'s turf' : 'Your gang\'s turf';
+    const limit = S.limit ? ` A gang can hold up to ${S.limit} blocks.` : '';
+    $('rules').textContent = S.kind === 'app'
+      ? `Striped blocks belong to gangs: you can't take them.${limit} The blocks you pick are claimed when your application is accepted (the ones nobody has taken by then).`
+      : S.mode === 's'
+        ? 'Striped blocks belong to other gangs: you can\'t take them. You\'re faction staff, so there\'s no block limit. The live map in Discord updates a few seconds after you save.'
+        : `Striped blocks belong to other gangs: you can't take them.${limit} The live map in Discord updates a few seconds after you save.`;
+    const foot = $('foot');
+    foot.replaceChildren(`Each block is 150 m across. This link is just for you and works until ${clock(S.expires)}.`);
+    if (S.liveMap) {
+      const a = document.createElement('a');
+      a.href = S.liveMap;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = 'See the live map in Discord';
+      foot.append(' ', a);
+    }
+  }
+
+  // ── Talking to the bot ──
+  const OFFLINE = 'Couldn\'t reach the bot. If it (or its relay) restarted, this link stopped working: press Draw turf in Discord for a new one. Your drawing stays on this device.';
+  async function api(what, data) {
+    let res;
+    try {
+      res = await fetch(`/turf/api/${what}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ t: S.token, ...data }), cache: 'no-store', credentials: 'omit',
+      });
+    } catch {
+      return { ok: false, offline: true, message: OFFLINE };
+    }
+    let body = null;
+    try { body = await res.json(); } catch { /* below */ }
+    if (!body || typeof body !== 'object') return { ok: false, offline: true, status: res.status, message: OFFLINE };
+    return { ...body, ok: res.ok && body.ok === true, status: res.status };
+  }
+  function applyState(st, { keepDrawing = true } = {}) {
+    S.limit = st.limit;
+    S.name = st.name;
+    S.color = st.color;
+    S.liveMap = st.liveMap;
+    setOthers(st.others);
+    const saved = new Set(st.mine);
+    if (!keepDrawing || !isDirty()) {
+      mine = saved;
+      base = new Set(saved);
+    } else { // keep the drawing, but not blocks another gang took meanwhile
+      let gone = 0;
+      for (const k of [...mine]) if (owner.has(k)) { mine.delete(k); gone += 1; }
+      if (gone) toast(`${plural(gone, 'block')} you drew ${gone === 1 ? 'was' : 'were'} just taken by another gang.`, 'warn', 7000);
+    }
+    mineShape = shapeOf(mine);
+    renderText();
+    updateUi();
+    saveDraft();
+    redraw();
+  }
+  async function save() {
+    if (saving || !isDirty() || !editable() || overLimit()) return;
+    saving = true;
+    updateUi();
+    try {
+      const r = await api('save', { cells: [...mine], base: [...base] });
+      if (r.ok) {
+        applyState(r.state, { keepDrawing: false });
+        clearDraft();
+        toast([r.message, ...(r.notes || [])].join(' '), 'ok', 8000);
+      } else {
+        if (r.state) applyState(r.state);
+        if (r.status === 410 || r.status === 403 || r.status === 503) setBlocked(r.message || OFFLINE);
+        toast(r.message || OFFLINE, 'error', 9000);
+      }
+    } finally {
+      saving = false;
+      updateUi();
+    }
+  }
+  let lastPoll = Date.now();
+  async function poll() {
+    if (saving || document.hidden || blocked) return;
+    lastPoll = Date.now();
+    const r = await api('state', {});
+    if (saving) return;
+    if (r.ok && r.state) applyState(r.state);
+    else if (r.status === 410 || r.status === 403) setBlocked(r.message);
+  }
+  setInterval(poll, 30_000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - lastPoll > 10_000) poll(); });
+  setInterval(() => {
+    if (!blocked && Date.now() > S.expires) setBlocked(`This link has expired (they work for ${S.linkMinutes} minutes). Press Draw turf in Discord for a new one: your drawing stays on this device and comes back on the new link.`);
+  }, 10_000);
+  window.addEventListener('beforeunload', (ev) => {
+    if (isDirty() && editable()) { ev.preventDefault(); ev.returnValue = ''; }
+  });
+
+  // An unsaved drawing is kept on this device, so it comes back on a new link (an expired one, a reload)
+  const DRAFT = `turf-draft:${S.id}`;
+  function saveDraft() {
+    try {
+      if (isDirty()) localStorage.setItem(DRAFT, JSON.stringify({ mine: [...mine], base: [...base], at: Date.now() }));
+      else localStorage.removeItem(DRAFT);
+    } catch { /* private browsing: no drafts */ }
+  }
+  function clearDraft() {
+    try { localStorage.removeItem(DRAFT); } catch { /* fine */ }
+  }
+  function restoreDraft() {
+    let d = null;
+    try { d = JSON.parse(localStorage.getItem(DRAFT) || 'null'); } catch { d = null; }
+    if (!d || !Array.isArray(d.mine) || !Array.isArray(d.base) || !(Date.now() - d.at < 24 * 3600_000)) { clearDraft(); return; }
+    const ok = (k) => typeof k === 'string' && /^\d{1,3},\d{1,3}$/.test(k) && onGrid(...parse(k));
+    const drawn = new Set(d.mine.filter((k) => ok(k) && !owner.has(k)));
+    if (drawn.size === mine.size && [...drawn].every((k) => mine.has(k))) { clearDraft(); return; }
+    pushUndo(mine);
+    mine = drawn;
+    base = new Set(d.base.filter(ok));
+    afterChange('Your unsaved drawing from before is back. Press Save to keep it, or Undo to go back to what\'s saved.');
+  }
+
+  // ── Start ──
+  resize();
+  setOthers(S.others);
+  renderText();
+  updateUi();
+  fitCells(mine);
+  restoreDraft();
+  if (S.lost) toast(`${plural(S.lost, 'block')} you picked ${S.lost === 1 ? 'is' : 'are'} another gang's now, so ${S.lost === 1 ? 'it isn\'t' : 'they aren\'t'} on the map.`, 'warn', 8000);
+  else if (W <= 760 && !mine.size) toast('Draw around the area you want, then press Save. Help explains the rest.', 'info', 7000);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+{# Subscription helpers for the server dashboard. Import with: {% from "_plan.html" import lockbar, locked, lockicon with context %} #}
+{% macro locked(f) -%}{% if plan and not plan.features[f] %} data-locked="{{ f }}"{% endif %}{%- endmacro %}
+
+{% macro lockicon(f) -%}
+{% if plan and not plan.features[f] %}<svg class="i side-lock" aria-label="Locked"><use href="#i-lock"/></svg>{% endif %}
+{%- endmacro %}
+
+{% macro lockbar(f) -%}
+{% if plan and not plan.features[f] %}
+<div class="lockbar">
+  <div class="lockbar-icon"><svg class="i"><use href="#i-lock"/></svg></div>
+  <div class="lockbar-text">
+    <b>{{ feature_names[f] }} needs Novel {{ tier_names[needed[f]] }}</b>
+    <small>{% if plan.active %}This server is on {{ plan.tier_name }}{{ ' (trial)' if plan.trial }}. Upgrade to unlock it.{% elif plan.ended %}This server's plan has ended. Your settings are saved and come back as soon as you renew.{% else %}This server doesn't have a subscription yet.{% endif %}</small>
+  </div>
+  {% if admin %}<a class="btn sm" href="#subscription">Unlock</a>{% else %}<a class="btn ghost sm" href="/pricing">View plans</a>{% endif %}
+</div>
+{% endif %}
+{%- endmacro %}

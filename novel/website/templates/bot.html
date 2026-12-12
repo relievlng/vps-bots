@@ -1,0 +1,169 @@
+{% extends "base.html" %}
+{% block title %}Bot settings · {{ config.BRAND }}{% endblock %}
+{% block body %}
+<main class="container" style="max-width:820px">
+  <div class="page-head">
+    <h1>Bot settings</h1>
+    <p>Bot-wide options, visible only to owners listed in <code>OWNER_IDS</code>.</p>
+  </div>
+
+  <div class="overview-stats" id="stats">
+    {% for _ in range(4) %}<div class="skeleton" style="height:88px"></div>{% endfor %}
+  </div>
+
+  <div class="card panel">
+    <div class="panel-head"><h2>Status</h2><p>What shows under Novel's name in every server.</p></div>
+    <div class="row">
+      <div class="row-text"><b>Online status</b></div>
+      <div class="row-control auto">
+        <div class="segmented" id="status">
+          <label><input type="radio" name="status" value="online"><span>Online</span></label>
+          <label><input type="radio" name="status" value="idle"><span>Idle</span></label>
+          <label><input type="radio" name="status" value="dnd"><span>Do not disturb</span></label>
+        </div>
+      </div>
+    </div>
+    <div class="row">
+      <div class="row-text"><b>Activity</b><small>Leave the text empty for no activity.</small></div>
+      <div class="row-control" style="display:flex;gap:8px;width:420px">
+        <select id="ptype" style="width:150px">
+          <option value="playing">Playing</option><option value="watching">Watching</option>
+          <option value="listening">Listening to</option><option value="competing">Competing in</option>
+        </select>
+        <input id="ptext" maxlength="128" placeholder="/ticket">
+      </div>
+    </div>
+    <div class="row" style="justify-content:flex-end"><button class="btn sm" id="psave">Save status</button></div>
+  </div>
+
+  <div class="card panel" style="margin-top:20px">
+    <div class="panel-head"><h2>Subscriptions</h2><p>Give a server a plan directly. Same plan adds time; a different plan starts now. New servers get a {{ config.TRIAL_DAYS }} day Pro trial on their own.</p></div>
+    <form class="sub-form" id="grant-form" autocomplete="off">
+      <select name="guild_id" id="grant-guild" required><option value="">Choose a server…</option></select>
+      <select name="tier"><option value="pro">Pro</option><option value="basic">Basic</option></select>
+      <select name="days">
+        <option value="7">7 days</option><option value="30" selected>1 month</option><option value="90">3 months</option>
+        <option value="365">1 year</option><option value="0">Lifetime</option>
+      </select>
+      <button class="btn sm" type="submit">Grant</button>
+    </form>
+    <table class="sub-table"><thead><tr><th>Server</th><th>Plan</th><th>Ends</th><th>From</th><th></th></tr></thead>
+      <tbody id="subs"><tr><td colspan="5" class="faint">Loading…</td></tr></tbody></table>
+  </div>
+
+  <div class="card panel" style="margin-top:20px">
+    <div class="panel-head"><h2>License keys</h2><p>Sell or give these out. Server admins redeem them with <b>/subscription</b> or on the dashboard. Each key works once.</p></div>
+    <form class="sub-form keys" id="key-form" autocomplete="off">
+      <select name="tier"><option value="pro">Pro</option><option value="basic">Basic</option></select>
+      <select name="days">
+        <option value="7">7 days</option><option value="30" selected>1 month</option><option value="90">3 months</option>
+        <option value="365">1 year</option><option value="0">Lifetime</option>
+      </select>
+      <input name="count" type="number" min="1" max="50" value="1" aria-label="How many">
+      <input name="note" maxlength="200" placeholder="Note, e.g. buyer or order number">
+      <button class="btn sm" type="submit">Create</button>
+    </form>
+    <div class="new-keys" id="new-keys" hidden><b>New keys</b><pre id="new-keys-list"></pre><button class="btn ghost xs" id="copy-keys" type="button">Copy all</button></div>
+    <table class="sub-table"><thead><tr><th>Key</th><th>Plan</th><th>Status</th><th>Note</th><th></th></tr></thead>
+      <tbody id="keys"><tr><td colspan="5" class="faint">Loading…</td></tr></tbody></table>
+  </div>
+</main>
+{% endblock %}
+{% block scripts %}
+<script>
+(async () => {
+  const fmt = s => `${Math.floor(s / 86400)}d ${Math.floor(s % 86400 / 3600)}h ${Math.floor(s % 3600 / 60)}m`;
+  try {
+    const d = await api("GET", "/api/bot/presence");
+    const s = d.stats;
+    document.getElementById("stats").innerHTML = [
+      [s.guilds, "Servers"], [s.members.toLocaleString(), "Members"],
+      [s.tickets_open, "Open tickets"], [fmt(s.uptime), "Uptime"],
+    ].map(([v, l]) => `<div class="card mini-stat"><b>${esc(v)}</b><span>${l}</span></div>`).join("");
+    document.querySelector(`#status input[value="${d.status}"]`).checked = true;
+    document.getElementById("ptype").value = d.type;
+    document.getElementById("ptext").value = d.text || "";
+  } catch (e) { toast(e.message, false); }
+
+  document.getElementById("psave").onclick = async () => {
+    try {
+      await api("POST", "/api/bot/presence", {
+        status: document.querySelector("#status input:checked")?.value || "online",
+        type: document.getElementById("ptype").value,
+        text: document.getElementById("ptext").value,
+      });
+      toast("Status updated");
+    } catch (e) { toast(e.message, false); }
+  };
+})();
+
+(() => {
+  const $ = id => document.getElementById(id);
+  const date = ts => new Date(ts * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+  const SOURCE = { trial: "Free trial", key: "Key", manual: "Granted" };
+  let tiers = {};
+  const srv = s => `<div class="srv">${s.icon ? `<img src="${esc(s.icon)}" alt="">` : `<span class="ph">${esc((s.name || "?")[0])}</span>`}
+      <div><b>${esc(s.name)}</b>${s.in_server ? "" : ` <span class="faint" style="font-size:12px">· left</span>`}</div></div>`;
+
+  async function load() {
+    try {
+      const d = await api("GET", "/api/bot/subscriptions");
+      tiers = d.tiers;
+      const pick = $("grant-guild"), keep = pick.value;
+      pick.innerHTML = `<option value="">Choose a server…</option>` + d.guilds.map(g => `<option value="${g.id}">${esc(g.name)}</option>`).join("");
+      pick.value = keep;
+      $("subs").innerHTML = d.subs.length ? d.subs.map(s => `
+        <tr class="${s.active ? "" : "dim"}">
+          <td>${srv(s)}</td>
+          <td>${esc(tiers[s.tier] || s.tier)}${s.source === "trial" ? " trial" : ""}</td>
+          <td>${s.expires ? (s.active ? date(s.expires) : `Ended ${date(s.expires)}`) : "Lifetime"}</td>
+          <td class="faint">${SOURCE[s.source] || esc(s.source)}${s.note ? ` · <code>${esc(s.note)}</code>` : ""}</td>
+          <td style="text-align:right">${s.active ? `<button class="btn danger xs" data-end="${s.guild_id}" data-name="${esc(s.name)}">End</button>` : ""}</td>
+        </tr>`).join("") : `<tr><td colspan="5" class="faint">No subscriptions yet.</td></tr>`;
+      $("keys").innerHTML = d.keys.length ? d.keys.map(k => `
+        <tr class="${k.redeemed || k.revoked ? "dim" : ""}">
+          <td><code>${esc(k.code)}</code></td>
+          <td>${esc(tiers[k.tier] || k.tier)} · ${esc(k.length)}</td>
+          <td>${k.revoked ? "Cancelled" : k.redeemed ? `Used on ${esc(k.server || "a server")}, ${date(k.redeemed)}` : `<span style="color:var(--green)">Unused</span>`}</td>
+          <td class="faint">${esc(k.note || "")}</td>
+          <td style="text-align:right">${!k.redeemed && !k.revoked ? `<button class="btn danger xs" data-revoke="${esc(k.code)}">Cancel</button>` : ""}</td>
+        </tr>`).join("") : `<tr><td colspan="5" class="faint">No keys yet.</td></tr>`;
+    } catch (e) { toast(e.message, false); }
+  }
+
+  $("grant-form").addEventListener("submit", async e => {
+    e.preventDefault();
+    const body = Object.fromEntries(new FormData(e.target));
+    try { const r = await api("POST", "/api/bot/subscriptions", body); toast(`Done: ${r.label}`); load(); }
+    catch (err) { toast(err.message, false); }
+  });
+  $("key-form").addEventListener("submit", async e => {
+    e.preventDefault();
+    const body = Object.fromEntries(new FormData(e.target));
+    try {
+      const r = await api("POST", "/api/bot/keys", body);
+      $("new-keys-list").textContent = r.codes.join("\n");
+      $("new-keys").hidden = false;
+      toast(`${r.codes.length} key${r.codes.length === 1 ? "" : "s"} created`);
+      load();
+    } catch (err) { toast(err.message, false); }
+  });
+  $("copy-keys").onclick = async () => {
+    try { await navigator.clipboard.writeText($("new-keys-list").textContent); toast("Copied"); }
+    catch { toast("Select the keys and copy them", false); }
+  };
+  document.addEventListener("click", async e => {
+    const end = e.target.closest("[data-end]"), rev = e.target.closest("[data-revoke]");
+    try {
+      if (end && confirm(`End the plan on ${end.dataset.name} now? Its features lock straight away.`)) {
+        await api("POST", `/api/bot/subscriptions/${end.dataset.end}/end`, {}); toast("Plan ended"); load();
+      }
+      if (rev && confirm(`Cancel ${rev.dataset.revoke}? Nobody will be able to redeem it.`)) {
+        await api("POST", `/api/bot/keys/${encodeURIComponent(rev.dataset.revoke)}/revoke`, {}); toast("Key cancelled"); load();
+      }
+    } catch (err) { toast(err.message, false); }
+  });
+  load();
+})();
+</script>
+{% endblock %}

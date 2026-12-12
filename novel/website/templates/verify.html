@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Verify · {{ guild.name }}{% endblock %}
+{% block body %}
+<main class="container verify-wrap">
+  <div class="card verify-card">
+    {% if guild.icon %}<img class="verify-icon" src="{{ guild.icon }}" alt="">
+    {% else %}<div class="verify-icon fallback">{{ guild.name[:1] }}</div>{% endif %}
+    <h1>Verify for {{ guild.name }}</h1>
+    <p class="muted">{{ "{:,}".format(guild.member_count or 0) }} members</p>
+
+    {% if not guild.configured %}
+      <div class="verify-note bad"><svg class="i"><use href="#i-alert"/></svg>
+        Verification isn't set up on this server yet. Ask a server admin to finish setting it up.</div>
+    {% elif guild.method != "web" %}
+      <div class="verify-note"><svg class="i"><use href="#i-alert"/></svg>
+        This server verifies inside Discord. Press the <b>Verify</b> button in the server's verification channel.</div>
+    {% else %}
+      {% if failed %}<div class="verify-note bad"><svg class="i"><use href="#i-alert"/></svg>The security check didn't pass. Please try again.</div>{% endif %}
+      <form class="verify-form" method="post" action="/verify/{{ guild.id }}/start" data-device="{{ device_id }}">
+        <input type="hidden" name="fp" value="">
+        {% if config.TURNSTILE %}
+        <div class="cf-turnstile" data-sitekey="{{ config.TURNSTILE_SITE_KEY }}" data-theme="dark" data-action="verify"
+             data-callback="tsDone" data-expired-callback="tsReset" data-error-callback="tsReset"></div>
+        {% endif %}
+        <button class="btn verify-btn" type="submit" {% if config.TURNSTILE %}disabled{% endif %}><svg class="i"><use href="#i-shield"/></svg>Continue with Discord</button>
+      </form>
+      <ul class="verify-list">
+        <li><svg class="i"><use href="#i-check"/></svg>We only see your Discord username and ID, not your email or servers.</li>
+        <li><svg class="i"><use href="#i-lock"/></svg>To stop alt accounts and ban evasion we record your IP address and look up its network and approximate location (city, ISP, VPN), details Discord shares when you log in ({% if config.VERIFY_EMAIL %}a masked copy of your email and whether it's verified, {% endif %}2FA, Nitro, language), a fingerprint of this browser and device (OS, screen, graphics card, CPU, fonts, time zone, language, connection, connected device counts, browser features) and whether the page was used with a mouse or keyboard. A device ID is kept in your browser. Only Novel staff can see this, not this server's admins{% if config.IP_RETENTION_DAYS %}. IP, location and device details are deleted after {{ config.IP_RETENTION_DAYS }} days{% endif %}.</li>
+        <li><svg class="i"><use href="#i-zap"/></svg>Takes a few seconds. You'll get your role straight away unless staff need to review it.</li>
+      </ul>
+    {% endif %}
+  </div>
+</main>
+{% endblock %}
+{% block scripts %}
+{% if guild.configured and guild.method == "web" %}<script src="/static/fp.js?v={{ v }}"></script>{% endif %}
+{% if config.TURNSTILE %}{% include "_turnstile.html" %}{% endif %}
+{% endblock %}

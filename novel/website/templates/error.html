@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}{{ code }} · {{ config.BRAND }}{% endblock %}
+{% block body %}
+<main class="container">
+  <div class="card error-box">
+    <h1>{{ code }}</h1>
+    <p>{{ message or "Something went wrong." }}</p>
+    <a class="btn" href="{{ '/servers' if user else '/' }}">Go back</a>
+  </div>
+</main>
+{% endblock %}

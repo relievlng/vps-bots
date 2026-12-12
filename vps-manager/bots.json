@@ -1,0 +1,218 @@
+{
+  "$comment": "Bots the control panel manages on this VPS. Edit this file and restart the agent to add or change one. Fields: README.md, 'The agent'.",
+  "bots": [
+    {
+      "id": "novel",
+      "name": "Novel Management",
+      "description": "Verification, moderation and tickets bot, plus the panel.logicoce.com website.",
+      "language": "python",
+      "python": "C:\\Python312\\python.exe",
+      "kind": "bot",
+      "path": "C:\\Users\\wink\\Documents\\Bot\\Bot",
+      "components": [
+        {
+          "name": "Discord bot",
+          "pidFile": "logs\\bot.pid",
+          "commandLine": "*bot.py*"
+        },
+        {
+          "name": "Website",
+          "pidFile": "logs\\website.pid",
+          "commandLine": "*app.py*"
+        }
+      ],
+      "actions": {
+        "start": "& .\\start.ps1",
+        "stop": "& .\\stop.ps1",
+        "restart": "& .\\start.ps1"
+      },
+      "logs": [
+        "logs\\bot.log",
+        "logs\\bot.out.log",
+        "logs\\website.log",
+        "logs\\website.out.log",
+        "C:\\auto-update\\update.log"
+      ],
+      "git": {
+        "branch": "main"
+      },
+      "afterUpdate": "if ($ChangedFiles -contains 'requirements.txt') { & C:\\Python312\\python.exe -m pip install --disable-pip-version-check -r requirements.txt }",
+      "restartAfterUpdate": true,
+      "subscriptions": {
+        "provider": "novel",
+        "python": "C:\\Python312\\python.exe"
+      },
+      "payment": {
+        "file": "data\\payment-mode.json",
+        "notice": "Payment was not received. Please contact the bot owner @wjnq for assistance."
+      },
+      "links": [
+        {
+          "label": "panel.logicoce.com",
+          "url": "https://panel.logicoce.com"
+        }
+      ]
+    },
+    {
+      "id": "server-manager",
+      "name": "048",
+      "description": "The 048 bot (Server Manager): member verification and detailed server logs (discord.js). Runs from the DiscordBot scheduled task.",
+      "language": "node",
+      "kind": "bot",
+      "path": "C:\\discord-bot",
+      "components": [
+        {
+          "name": "Bot",
+          "image": "node.exe",
+          "parentCommandLine": "*C:\\discord-bot\\logs\\bot.log*"
+        }
+      ],
+      "actions": {
+        "start": "Start-BotTask -TaskName 'DiscordBot'",
+        "stop": "Stop-BotTask -TaskName 'DiscordBot' -Script 'C:\\discord-bot\\run-bot.ps1' -Orphans '*C:\\discord-bot\\logs\\bot.log*'",
+        "restart": "Restart-BotTask -TaskName 'DiscordBot' -Script 'C:\\discord-bot\\run-bot.ps1' -Orphans '*C:\\discord-bot\\logs\\bot.log*'"
+      },
+      "logs": [
+        "logs\\bot.log"
+      ],
+      "git": {
+        "branch": "main"
+      },
+      "afterUpdate": "if ($ChangedFiles -match '^package(-lock)?\\.json$') { npm install --omit=dev --no-audit --no-fund }",
+      "restartAfterUpdate": true
+    },
+    {
+      "id": "da-trenches",
+      "name": "Da Trenches",
+      "description": "Da Trenches main, staff and faction bots, the FiveM bridge and the relay tunnel.",
+      "language": "node",
+      "kind": "bot",
+      "path": "C:\\datrenches-bot",
+      "components": [
+        {
+          "name": "Program (all 3 bots)",
+          "key": "program",
+          "image": "node.exe",
+          "parentCommandLine": "*C:\\datrenches-bot\\logs\\bot.log*"
+        },
+        {
+          "name": "Main bot",
+          "image": "node.exe",
+          "parentCommandLine": "*C:\\datrenches-bot\\logs\\bot.log*",
+          "statusFile": "data\\bot-status.json",
+          "statusKey": "main",
+          "restart": "& .\\scripts\\restart-one.ps1 -Bot main",
+          "token": { "file": ".env", "key": "DISCORD_TOKEN" }
+        },
+        {
+          "name": "Staff bot",
+          "image": "node.exe",
+          "parentCommandLine": "*C:\\datrenches-bot\\logs\\bot.log*",
+          "statusFile": "data\\bot-status.json",
+          "statusKey": "staff",
+          "restart": "& .\\scripts\\restart-one.ps1 -Bot staff",
+          "token": { "file": ".env", "key": "LOGS_BOT_TOKEN" }
+        },
+        {
+          "name": "Faction bot",
+          "image": "node.exe",
+          "parentCommandLine": "*C:\\datrenches-bot\\logs\\bot.log*",
+          "statusFile": "data\\bot-status.json",
+          "statusKey": "faction",
+          "restart": "& .\\scripts\\restart-one.ps1 -Bot faction",
+          "token": { "file": ".env", "key": "FACTION_BOT_TOKEN" }
+        },
+        {
+          "name": "FiveM relay",
+          "image": "cloudflared.exe",
+          "commandLine": "*C:\\datrenches-bot\\cloudflared\\*",
+          "optional": true
+        }
+      ],
+      "actions": {
+        "start": "& .\\scripts\\vps.ps1 -Action Start -NoPause",
+        "stop": "& .\\scripts\\vps.ps1 -Action Stop -NoPause",
+        "restart": "Restart-BotTask -TaskName 'DaTrenchesBots' -Script 'C:\\datrenches-bot\\run-bot.ps1' -Orphans '*C:\\datrenches-bot\\logs\\bot.log*'"
+      },
+      "logs": [
+        "logs\\bot.log",
+        "logs\\relay-runner.log",
+        "cloudflared\\relay.log"
+      ],
+      "git": {
+        "branch": "main"
+      },
+      "afterUpdate": "if ($ChangedFiles -match '^package(-lock)?\\.json$') { npm install --omit=dev --no-audit --no-fund }",
+      "restartAfterUpdate": true,
+      "payment": {
+        "file": "data\\payment-mode.json",
+        "notice": "Payment was not received. Please contact the bot owner @pmxl for assistance."
+      },
+      "links": []
+    },
+    {
+      "id": "voidbots",
+      "name": "VoidBots",
+      "description": "Void, staff, customer and media bots (Python) and the Void auth server (Node).",
+      "language": "python",
+      "python": "C:\\Python312\\python.exe",
+      "kind": "bot",
+      "path": "C:\\Users\\wink\\Downloads\\voidbots-v2-update",
+      "components": [
+        {
+          "name": "Void bot",
+          "image": "python.exe",
+          "commandLine": "*voidbots-v2-update\\void_bot.py*",
+          "restart": "[void](Stop-ProcessTree -Name 'python.exe' -CommandLine '*voidbots-v2-update\\void_bot.py*'); Start-Sleep 2; & C:\\voidbots\\start-bots.ps1 -Only void_bot",
+          "token": { "file": "C:\\voidbots\\void.env", "key": "VOID_TOKEN" }
+        },
+        {
+          "name": "Staff bot",
+          "image": "python.exe",
+          "commandLine": "*voidbots-v2-update\\staff_bot.py*",
+          "restart": "[void](Stop-ProcessTree -Name 'python.exe' -CommandLine '*voidbots-v2-update\\staff_bot.py*'); Start-Sleep 2; & C:\\voidbots\\start-bots.ps1 -Only staff_bot",
+          "token": { "file": "C:\\voidbots\\staff.env", "key": "DISCORD_TOKEN" }
+        },
+        {
+          "name": "Customer bot",
+          "image": "python.exe",
+          "commandLine": "*voidbots-v2-update\\customer_bot.py*",
+          "restart": "[void](Stop-ProcessTree -Name 'python.exe' -CommandLine '*voidbots-v2-update\\customer_bot.py*'); Start-Sleep 2; & C:\\voidbots\\start-bots.ps1 -Only customer_bot",
+          "token": { "file": "C:\\voidbots\\customer.env", "key": "DISCORD_TOKEN" }
+        },
+        {
+          "name": "Media bot",
+          "image": "python.exe",
+          "commandLine": "*voidbots-v2-update\\media_bot.py*",
+          "restart": "[void](Stop-ProcessTree -Name 'python.exe' -CommandLine '*voidbots-v2-update\\media_bot.py*'); Start-Sleep 2; & C:\\voidbots\\start-bots.ps1 -Only media_bot",
+          "token": { "file": "C:\\voidbots\\media.env", "key": "MEDIA_TOKEN" }
+        },
+        {
+          "name": "Auth server",
+          "image": "node.exe",
+          "parentCommandLine": "*C:\\voidbots\\start-auth.ps1*",
+          "optional": true,
+          "restart": "Restart-BotTask -TaskName 'VoidAuthServer' -Script 'C:\\voidbots\\start-auth.ps1'"
+        }
+      ],
+      "actions": {
+        "start": "Start-BotTask -TaskName 'VoidAuthServer'; if ((Get-ScheduledTask -TaskName 'VoidBots').State -eq 'Disabled') { Enable-ScheduledTask -TaskName 'VoidBots' | Out-Null; Write-Output \"Turned the VoidBots task back on (every 5 minutes it starts any Void bot that stopped).\" }; & C:\\voidbots\\start-bots.ps1",
+        "stop": "if ((Get-ScheduledTask -TaskName 'VoidBots').State -ne 'Disabled') { Disable-ScheduledTask -TaskName 'VoidBots' | Out-Null; Write-Output \"Turned off the VoidBots task so the bots stay stopped (Start turns it back on).\" }; for ($i = 0; $i -lt 60 -and (Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*-File*C:\\voidbots\\start-bots.ps1*' }); $i++) { Start-Sleep 1 }; foreach ($b in 'void_bot','staff_bot','customer_bot','media_bot') { [void](Stop-ProcessTree -Name 'python.exe' -CommandLine \"*voidbots-v2-update\\$b.py*\") }; Stop-BotTask -TaskName 'VoidAuthServer' -Script 'C:\\voidbots\\start-auth.ps1'",
+        "restart": "if ((Get-ScheduledTask -TaskName 'VoidBots').State -eq 'Disabled') { Enable-ScheduledTask -TaskName 'VoidBots' | Out-Null; Write-Output \"Turned the VoidBots task back on (every 5 minutes it starts any Void bot that stopped).\" }; foreach ($b in 'void_bot','staff_bot','customer_bot','media_bot') { [void](Stop-ProcessTree -Name 'python.exe' -CommandLine \"*voidbots-v2-update\\$b.py*\") }; Start-Sleep 2; & C:\\voidbots\\start-bots.ps1"
+      },
+      "logs": [
+        "C:\\voidbots\\void_bot-err.log",
+        "C:\\voidbots\\staff_bot-err.log",
+        "C:\\voidbots\\customer_bot-err.log",
+        "C:\\voidbots\\media_bot-err.log",
+        "C:\\voidbots\\auth_server.log",
+        "C:\\voidbots\\auth_server-err.log"
+      ],
+      "git": {
+        "branch": "main"
+      },
+      "afterUpdate": "if ($ChangedFiles -contains 'requirements.txt') { & C:\\Python312\\python.exe -m pip install --disable-pip-version-check -r requirements.txt }",
+      "restartAfterUpdate": true
+    }
+  ]
+}

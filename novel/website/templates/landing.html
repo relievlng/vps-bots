@@ -1,0 +1,122 @@
+{% extends "base.html" %}
+{% block title %}{{ config.BRAND_FULL }} - {{ config.TAGLINE }}{% endblock %}
+{% block body %}
+<section class="hero" style="position:relative">
+  <div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-bottom:24px">
+    <span class="pill"><span class="dot {{ 'on' if stats else '' }}"></span>{{ 'Online' if stats else 'Offline right now' }}{% if stats and stats.latency_ms %} · {{ stats.latency_ms }} ms{% endif %}</span>
+    {% if season == 'christmas' %}<span class="pill xmas-pill"><svg class="i"><use href="#i-tree"/></svg>Happy holidays</span>{% endif %}
+  </div>
+  <h1>{{ config.BRAND_FULL }}</h1>
+  <p>Verification, moderation, tickets and FiveM player details for your Discord server, all set up from one dashboard.</p>
+  <div class="actions">
+    <a class="btn" href="{{ config.INVITE_URL }}" target="_blank" rel="noopener">Add to Discord</a>
+    <a class="btn ghost" href="{{ '/servers' if user else '/login' }}">{{ 'Open dashboard' if user else 'Log in' }}</a>
+  </div>
+  {% if stats %}
+  <div class="stat-strip">
+    <span><b>{{ '{:,}'.format(stats.guilds) }}</b> server{{ '' if stats.guilds == 1 else 's' }}</span>
+    <span><b>{{ '{:,}'.format(stats.members) }}</b> members</span>
+    <span><b>{{ '{:,}'.format(stats.verified) }}</b> verified</span>
+    <span><b>{{ '{:,}'.format(stats.tickets_total) }}</b> tickets handled</span>
+  </div>
+  {% endif %}
+</section>
+
+<section class="section" id="features" style="padding-top:10px">
+  <h2 class="land-h">What Novel does</h2>
+  <div class="features card">
+    <div class="feature"><div class="feature-icon"><svg class="i"><use href="#i-shield"/></svg></div>
+      <div><h3>Verification</h3><p>A button or captcha to get in, a minimum account age, and roles swapped once they pass. Pro adds checks on the website for alts and VPNs.</p></div></div>
+    <div class="feature"><div class="feature-icon"><svg class="i"><use href="#i-gavel"/></svg></div>
+      <div><h3>Moderation</h3><p>Warnings that turn into timeouts, kicks or bans when they add up. Every action is logged, and staff can act from the dashboard.</p></div></div>
+    <div class="feature"><div class="feature-icon"><svg class="i"><use href="#i-zap"/></svg></div>
+      <div><h3>Anti-raid and anti-spam</h3><p>Stops message floods, mass mentions and scam links. Raid mode removes raid accounts and pauses invites.</p></div></div>
+    <div class="feature"><div class="feature-icon"><svg class="i"><use href="#i-ticket"/></svg></div>
+      <div><h3>Tickets</h3><p>Tickets in Discord or on the website, with claiming, priorities, notes, transcripts and ratings.</p></div></div>
+    <div class="feature"><div class="feature-icon"><svg class="i"><use href="#i-users"/></svg></div>
+      <div><h3>Trust scores</h3><p>See at a glance if someone was banned in other Novel servers, on FiveM, or on outside ban lists.</p></div></div>
+    <div class="feature"><div class="feature-icon"><svg class="i"><use href="#i-grid"/></svg></div>
+      <div><h3>FiveM</h3><p>Each player's in-game details beside their tickets: name, license, Steam and Discord, time played, txAdmin actions and anticheat bans.</p></div></div>
+  </div>
+</section>
+
+<section class="section" style="padding-top:10px">
+  <a class="card plan-strip" href="/pricing">
+    <div><b>Basic</b>{% if config.PRICE_BASIC %}<span>{{ config.PRICE_BASIC }} / {{ config.PRICE_PERIOD }}</span>{% endif %}</div>
+    <div><b>Pro</b>{% if config.PRICE_PRO %}<span>{{ config.PRICE_PRO }} / {{ config.PRICE_PERIOD }}</span>{% endif %}</div>
+    {% if config.TRIAL_DAYS %}<div><b>Free trial</b><span>{{ config.TRIAL_DAYS }} days of Pro for new servers</span></div>{% endif %}
+    <span class="btn ghost sm">Compare plans</span>
+  </a>
+</section>
+
+{% macro review_card(r) %}
+<figure class="review" data-id="{{ r.id }}">
+  <div class="review-top">
+    <div class="review-stars" aria-label="{{ r.stars }} out of 5">{% for n in range(5) %}<svg class="i{{ ' on' if n < r.stars }}"><use href="#i-star"/></svg>{% endfor %}</div>
+    <span class="review-date">{{ r.date }}</span>
+    {% if bot_staff %}<button class="review-hide" type="button" title="Hide from the website"><svg class="i"><use href="#i-x"/></svg></button>{% endif %}
+  </div>
+  <blockquote{% if not r.text %} class="faint"{% endif %}>{{ r.text or 'No written feedback.' }}</blockquote>
+  <figcaption>
+    {% if r.icon %}<img src="{{ r.icon }}" alt="" loading="lazy">{% else %}<span class="review-icon">{{ r.server[:1] }}</span>{% endif %}
+    <span>{{ r.server }}</span>
+  </figcaption>
+</figure>
+{% endmacro %}
+
+<section class="reviews-section" id="reviews">
+  <div class="section-head" style="margin-bottom:28px">
+    <h2 class="land-h" style="margin:0">Reviews</h2>
+    {% if rating.count %}
+    <p class="rating-line">{% for n in range(5) %}<svg class="i{{ ' on' if n < rating.avg|round }}"><use href="#i-star"/></svg>{% endfor %}
+      <b>{{ '%.1f'|format(rating.avg) }}</b> average from {{ '{:,}'.format(rating.count) }} rating{{ '' if rating.count == 1 else 's' }} after support tickets</p>
+    {% else %}
+    <p>Members rate their support after each ticket. Reviews show up here.</p>
+    {% endif %}
+  </div>
+  {% for lane in lanes %}
+  <div class="marquee{{ ' reverse' if loop.index == 2 }}">
+    <div class="marquee-track" style="--dur: {{ lane|length * 7 }}s">
+      {% for r in lane %}{{ review_card(r) }}{% endfor %}
+      {% for r in lane %}<div aria-hidden="true" class="dup">{{ review_card(r) }}</div>{% endfor %}
+    </div>
+  </div>
+  {% else %}
+  {% if reviews %}<div class="review-grid">{% for r in reviews %}{{ review_card(r) }}{% endfor %}</div>{% endif %}
+  {% endfor %}
+</section>
+
+<section class="section" style="padding-top:40px">
+  <div class="card cta">
+    <h2>Add {{ config.BRAND }} to your server</h2>
+    <p>Invite it, then open the dashboard to pick what you want on.{% if config.TRIAL_DAYS %} Your server gets {{ config.TRIAL_DAYS }} days of Pro free.{% endif %}</p>
+    <div class="actions" style="display:flex;gap:12px;justify-content:center;flex-wrap:wrap">
+      <a class="btn" href="{{ config.INVITE_URL }}" target="_blank" rel="noopener">Add to Discord</a>
+      <a class="btn ghost" href="/pricing">Plans and pricing</a>
+    </div>
+  </div>
+</section>
+
+<footer class="footer">
+  <span>© {{ config.BRAND_FULL }}</span>
+  <nav class="footer-links">
+    <a href="/pricing">Plans</a>
+    <a href="{{ '/servers' if user else '/login' }}">Dashboard</a>
+    <a href="/tickets">My tickets</a>
+    <a href="{{ config.INVITE_URL }}" target="_blank" rel="noopener">Add to Discord</a>
+  </nav>
+</footer>
+{% endblock %}
+{% block scripts %}
+<script>
+document.querySelectorAll(".review-hide").forEach(btn => btn.addEventListener("click", async () => {
+  const id = btn.closest(".review").dataset.id;
+  if (!confirm("Hide this review from the website?")) return;
+  try {
+    await api("POST", `/api/reviews/${id}/hide`, {});
+    document.querySelectorAll(`.review[data-id="${id}"]`).forEach(el => el.remove());
+    toast("Review hidden");
+  } catch (e) { toast(e.message, false); }
+}));
+</script>
+{% endblock %}

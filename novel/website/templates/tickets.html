@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}My tickets · {{ config.BRAND }}{% endblock %}
+{% block body %}
+<main class="container" style="max-width:900px">
+  <div class="page-head">
+    <h1>My tickets</h1>
+    <p>Support tickets you've opened in any server that uses Novel.</p>
+  </div>
+  <div class="card">
+    {% for t in tickets %}
+    <a class="t-row" href="{% if t.channel_id and t.status != 'closed' %}https://discord.com/channels/{{ t.guild_id }}/{{ t.channel_id }}{% else %}/support/{{ t.guild_id }}/ticket/{{ t.id }}{% endif %}"
+       {% if loop.first %}style="border-top:0"{% endif %}>
+      <div class="t-main">
+        <div class="t-title"><span class="t-num">#{{ '%04d'|format(t.ticket_number) }}</span><b>{{ t.subject or 'No subject' }}</b></div>
+        <div class="t-sub">{{ t.guild_name }} · {{ t.message_count }} message{{ '' if t.message_count == 1 else 's' }}{% if t.channel_id %} · in Discord{% endif %}</div>
+      </div>
+      <div class="t-meta">
+        {% set s = {'open': ('Waiting for staff', 'warn'), 'pending': ('Staff replied', 'info'), 'closed': ('Closed', 'muted')}[t.status] %}
+        <span class="status {{ s[1] }}">{{ s[0] }}</span>
+        <small data-ts="{{ t.updated_at.timestamp()|int }}"></small>
+      </div>
+    </a>
+    {% else %}
+    <div class="empty">You haven't opened any tickets yet. Use a server's ticket panel in Discord to open one.</div>
+    {% endfor %}
+  </div>
+</main>
+{% endblock %}
+{% block scripts %}
+<script>document.querySelectorAll("[data-ts]").forEach(el => (el.textContent = "Updated " + ago(+el.dataset.ts)));</script>
+{% endblock %}

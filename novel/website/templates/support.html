@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}Support · {{ guild.name }}{% endblock %}
+{% block body %}
+<main class="container" style="max-width:1100px">
+  <div class="support-hero">
+    <div class="server-icon">{% if guild.icon %}<img src="{{ guild.icon }}" alt="">{% else %}{{ (guild.name or '?')[:1] }}{% endif %}</div>
+    <div>
+      <h1 style="font-size:32px">{{ guild.name }} support</h1>
+      <p class="muted">Talk to the staff team. You'll get a DM from Novel when they reply.</p>
+    </div>
+    {% if staff %}<a class="btn ghost sm" style="margin-left:auto" href="/servers/{{ guild.id }}#inbox"><svg class="i"><use href="#i-inbox"/></svg>Staff inbox</a>{% endif %}
+  </div>
+
+  <div class="support-grid">
+    <div class="card">
+      <div class="panel-head" style="padding-bottom:14px"><h2>Your tickets</h2></div>
+      {% for t in tickets %}
+      <a class="t-row" href="{% if t.channel_id and t.status != 'closed' %}https://discord.com/channels/{{ guild.id }}/{{ t.channel_id }}{% else %}/support/{{ guild.id }}/ticket/{{ t.id }}{% endif %}">
+        <div class="t-main">
+          <div class="t-title"><span class="t-num">#{{ '%04d'|format(t.ticket_number) }}</span><b>{{ t.subject or 'No subject' }}</b></div>
+          <div class="t-sub">{{ t.category_name or 'General' }} · {{ t.message_count }} message{{ '' if t.message_count == 1 else 's' }}{% if t.channel_id %} · in Discord{% endif %}</div>
+        </div>
+        <div class="t-meta">
+          {% set s = {'open': ('Waiting for staff', 'warn'), 'pending': ('Staff replied', 'info'), 'closed': ('Closed', 'muted')}[t.status] %}
+          <span class="status {{ s[1] }}">{{ s[0] }}</span>
+          <small data-ts="{{ t.updated_at.timestamp()|int }}"></small>
+        </div>
+      </a>
+      {% else %}
+      <div class="empty" style="border-top:1px solid var(--border)">No tickets yet.</div>
+      {% endfor %}
+    </div>
+
+    <div class="card new-ticket">
+      <h2>Open a ticket</h2>
+      {% if locked %}
+      <p class="muted" style="font-size:14px;margin-top:8px">{{ guild.name }} can't take new tickets right now. Contact the server's staff another way, or try again later.</p>
+      {% elif web_mode %}
+      <p class="muted" style="font-size:14px">Tell us what's going on and a staff member will get back to you here.</p>
+      <form id="new-ticket" autocomplete="off">
+        {% if types %}
+        <label for="type">Type</label>
+        <select id="type" name="type">{% for c in types %}<option value="{{ c.id }}">{{ c.emoji }} {{ c.name }}</option>{% endfor %}</select>
+        {% endif %}
+        <label for="subject">Subject</label>
+        <input id="subject" name="subject" required maxlength="100" placeholder="Short summary of your issue">
+        <label for="details">Details</label>
+        <textarea id="details" name="details" maxlength="1500" placeholder="Anything that helps staff help you faster"></textarea>
+        <button class="btn" type="submit"><svg class="i"><use href="#i-send"/></svg>Open ticket</button>
+      </form>
+      {% else %}
+      <p class="muted" style="font-size:14px;margin-top:8px">This server handles tickets inside Discord. Use the ticket panel in the server, or type <span class="tag">/ticket new</span>.</p>
+      {% endif %}
+    </div>
+  </div>
+</main>
+{% endblock %}
+{% block scripts %}
+<script>
+document.querySelectorAll("[data-ts]").forEach(el => (el.textContent = ago(+el.dataset.ts)));
+document.getElementById("new-ticket")?.addEventListener("submit", async e => {
+  e.preventDefault();
+  const f = e.target, btn = f.querySelector("button");
+  btn.disabled = true;
+  try {
+    const r = await api("POST", "/api/support/{{ guild.id }}/new", {
+      type: f.type?.value, subject: f.subject.value, details: f.details.value });
+    location.href = r.url;
+  } catch (err) { toast(err.message, false); btn.disabled = false; }
+});
+</script>
+{% endblock %}

@@ -1,0 +1,536 @@
+{% extends "base.html" %}
+{% block title %}Settings · {{ config.BRAND }}{% endblock %}
+{% from "_plan.html" import lockbar, locked, lockicon with context %}
+
+{% macro sel(field, source, empty='None') -%}
+<select data-field="{{ field }}" data-source="{{ source }}" data-empty="{{ empty }}"></select>
+{%- endmacro %}
+{% macro toggle(field) -%}
+<label class="switch"><input type="checkbox" data-field="{{ field }}"><span class="track"></span></label>
+{%- endmacro %}
+{% macro num(field, min, max) -%}
+<input type="number" data-field="{{ field }}" min="{{ min }}" max="{{ max }}" step="1">
+{%- endmacro %}
+{% macro row(title, desc) -%}
+<div class="row"><div class="row-text"><b>{{ title }}</b>{% if desc %}<small>{{ desc }}</small>{% endif %}</div>
+<div class="row-control {{ kwargs.get('cls', '') }}">{{ caller() }}</div></div>
+{%- endmacro %}
+
+{% block body %}
+<div class="app" data-guild="{{ guild_id }}" data-site="{{ config.SITE_URL }}" data-admin="{{ 1 if admin else 0 }}" data-active="{{ 1 if plan.active else 0 }}"
+     data-perms='{{ perms|tojson }}' id="app">
+  <aside class="side">
+    <div class="side-server" id="side-server">
+      <div class="skeleton" style="width:40px;height:40px"></div>
+      <div><div class="skeleton" style="width:120px;height:14px"></div></div>
+    </div>
+    <div class="side-label">Manage</div>
+    <a href="#inbox" data-nav="inbox"><svg class="i"><use href="#i-inbox"/></svg>Tickets{{ lockicon('tickets') }}<span class="side-count" id="inbox-badge" hidden></span></a>
+    <a href="#members" data-nav="members"><svg class="i"><use href="#i-users"/></svg>Members{{ lockicon('moderation') }}</a>
+    {% if admin %}<a href="#fivem" data-nav="fivem"><svg class="i"><use href="#i-globe"/></svg>FiveM</a>{% endif %}
+    {% if admin %}
+    <div class="side-label">General</div>
+    <a href="#subscription" data-nav="subscription"><svg class="i"><use href="#i-star"/></svg>Subscription<span class="plan-chip {{ plan.tier or 'none' }}">{{ (plan.tier_name ~ (' trial' if plan.trial else '')) if plan.active else 'Locked' }}</span></a>
+    <a href="#overview" data-nav="overview"><svg class="i"><use href="#i-grid"/></svg>Overview</a>
+    <a href="#appearance" data-nav="appearance"><svg class="i"><use href="#i-palette"/></svg>Appearance</a>
+    <a href="#profile" data-nav="profile"><svg class="i"><use href="#i-bot"/></svg>Bot profile{{ lockicon('bot_profile') }}</a>
+    <div class="side-label">Protection</div>
+    <a href="#verification" data-nav="verification"><svg class="i"><use href="#i-shield"/></svg>Verification{{ lockicon('verification') }}</a>
+    <a href="#alts" data-nav="alts"><svg class="i"><use href="#i-search"/></svg>Alt detection{{ lockicon('alt_detection') }}</a>
+    <a href="#antispam" data-nav="antispam"><svg class="i"><use href="#i-msg"/></svg>Anti-spam{{ lockicon('anti_spam') }}</a>
+    <a href="#antiraid" data-nav="antiraid"><svg class="i"><use href="#i-zap"/></svg>Anti-raid{{ lockicon('anti_raid') }}</a>
+    <a href="#trust" data-nav="trust"><svg class="i"><use href="#i-check"/></svg>Trust score{{ lockicon('trust') }}</a>
+    <a href="#security" data-nav="security"><svg class="i"><use href="#i-eye"/></svg>Security log{{ lockicon('security_log') }}</a>
+    <a href="#moderation" data-nav="moderation"><svg class="i"><use href="#i-gavel"/></svg>Moderation{{ lockicon('moderation') }}</a>
+    <a href="#welcome" data-nav="welcome"><svg class="i"><use href="#i-wave"/></svg>Welcome &amp; roles{{ lockicon('welcome') }}</a>
+    <div class="side-label">Ticket setup</div>
+    <a href="#tickets" data-nav="tickets"><svg class="i"><use href="#i-ticket"/></svg>Ticket settings{{ lockicon('tickets') }}</a>
+    <a href="#types" data-nav="types"><svg class="i"><use href="#i-list"/></svg>Ticket types{{ lockicon('tickets') }}</a>
+    {% endif %}
+  </aside>
+
+  <main class="main">
+    {% include "_inbox.html" %}
+    {% if admin %}
+    <!-- Subscription -->
+    <section data-section="subscription" hidden>
+      <div class="main-head">
+        <div><h1>Subscription</h1><p>This server's Novel plan and what it unlocks.</p></div>
+        <a class="btn ghost sm" href="/pricing" target="_blank" rel="noopener">Compare plans</a>
+      </div>
+      <div class="card plan-hero {{ plan.tier or 'none' }}">
+        <div class="plan-badge"><svg class="i"><use href="#{{ 'i-star' if plan.active else 'i-lock' }}"/></svg></div>
+        <div class="plan-info">
+          <small>Current plan</small>
+          <h2>{% if plan.active %}Novel {{ plan.tier_name }}{{ ' trial' if plan.trial }}{% else %}No active plan{% endif %}</h2>
+          <p class="muted">{% if plan.active and plan.lifetime %}Lifetime, never expires.
+            {% elif plan.active %}Ends <b data-ts="{{ plan.expires_at }}"></b> (<span data-rel="{{ plan.expires_at }}"></span>). Redeem another key before then to add more time.
+            {% elif plan.ended %}Ended <b data-ts="{{ plan.expires_at }}"></b>. Features are locked but your settings are saved.
+            {% else %}Redeem a key to unlock Novel's features on this server.{% endif %}</p>
+        </div>
+      </div>
+      <div class="card panel">
+        <div class="panel-head"><h2>Redeem a key</h2><p>Keys look like <code>NOVEL-XXXX-XXXX-XXXX</code>. Time on the same plan stacks; a higher plan starts now. You can also use <b>/subscription</b> in Discord.</p></div>
+        <form class="row redeem-row" id="redeem-form" autocomplete="off">
+          <input id="redeem-code" maxlength="40" placeholder="NOVEL-XXXX-XXXX-XXXX" spellcheck="false" required>
+          <button class="btn sm" type="submit">Redeem</button>
+        </form>
+        {% if config.STORE_URL %}
+        <div class="row">
+          <div class="row-text"><b>Need a key?</b><small>Buy one, then redeem it here.</small></div>
+          <a class="btn ghost sm" href="{{ config.STORE_URL }}" target="_blank" rel="noopener"><svg class="i"><use href="#i-ext"/></svg>Get a key</a>
+        </div>
+        {% endif %}
+      </div>
+      <div class="card panel">
+        <div class="panel-head"><h2>Features</h2></div>
+        {% for f, on in plan.features.items() %}
+        <div class="row">
+          <div class="row-text"><b>{{ feature_names[f] }}</b><small>Novel {{ tier_names[needed[f]] }}</small></div>
+          <span class="feat-state {{ 'on' if on }}"><svg class="i"><use href="#{{ 'i-check' if on else 'i-lock' }}"/></svg>{{ 'Included' if on else 'Locked' }}</span>
+        </div>
+        {% endfor %}
+      </div>
+    </section>
+
+    <!-- Overview -->    <section data-section="overview">
+      <div class="main-head"><div><h1>Overview</h1><p>Here's how your server is set up.</p></div></div>
+      <div class="overview-stats">
+        <div class="card mini-stat"><b id="st-members">-</b><span>Members</span></div>
+        <div class="card mini-stat"><b id="st-verified">-</b><span>Verified</span></div>
+        <div class="card mini-stat"><b id="st-open">-</b><span>Open tickets</span></div>
+        <div class="card mini-stat"><b id="st-closed">-</b><span>Closed tickets</span></div>
+      </div>
+      <div class="card panel">
+        <div class="panel-head"><h2>Setup checklist</h2><p>Finish these to get the most out of Novel.</p></div>
+        <div id="checklist" style="margin-top:10px"></div>
+      </div>
+    </section>
+
+    <!-- Appearance -->
+    <section data-section="appearance" hidden>
+      <div class="main-head"><div><h1>Appearance</h1><p>How Novel's messages look in your server.</p></div></div>
+      <div class="card panel">
+        <div class="panel-head"><h2>Accent color</h2><p>The colored bar on panels, tickets and welcome messages.</p></div>
+        <div class="row">
+          <div class="swatches" id="swatches"></div>
+          <div class="row-control auto"><input type="color" data-field="embed_color" data-type="color"></div>
+        </div>
+        <div class="preview-wrap"><div class="preview-label">Preview</div>
+          <div class="discord" data-preview="appearance"></div></div>
+      </div>
+    </section>
+
+    <!-- Bot profile -->
+    <section data-section="fivem" hidden>
+      <div class="main-head"><div><h1>FiveM</h1><p>Link your FiveM server so staff see each player's in-game details beside their tickets, and anticheat bans count towards trust scores.</p></div></div>
+      <div class="card panel">
+        <div class="panel-head row-between"><h2>Connection</h2><span class="status muted" id="fm-status">Checking</span></div>
+        <p class="fm-detail" id="fm-detail"></p>
+      </div>
+      <div class="card panel">
+        <div class="panel-head"><h2>Set it up</h2></div>
+        <ol class="fm-steps">
+          <li><b>Download the resource</b><small>Unzip it into your server's resources folder.</small>
+            <a class="btn sm" href="/servers/{{ guild_id }}/fivem/novel_staff.zip" download><svg class="i"><use href="#i-download"/></svg>Download novel_staff</a></li>
+          <li><b>Add these lines to server.cfg</b><small>The key works like a password, so keep it private.</small>
+            <pre class="fm-cfg" id="fm-cfg">Loading</pre>
+            <div class="fm-actions">
+              <button type="button" class="btn sm" id="fm-copy"><svg class="i"><use href="#i-copy"/></svg>Copy</button>
+              <button type="button" class="btn ghost sm" id="fm-show">Show key</button>
+              <button type="button" class="btn ghost sm" id="fm-regen">Make a new key</button>
+            </div></li>
+          <li><b>Restart your server</b><small>Or run <code>ensure novel_staff</code> in its console. It shows as connected here within a minute.</small></li>
+        </ol>
+      </div>
+    </section>
+
+    <section data-section="profile" hidden{{ locked('bot_profile') }}>
+      <div class="main-head"><div><h1>Bot profile</h1><p>Novel's name, avatar and bio in this server. Other servers keep their own.</p></div></div>
+      {{ lockbar('bot_profile') }}
+      <div class="bp-grid">
+        <div class="card panel">
+          <div class="panel-head"><h2>Profile</h2><p>Changes go to Discord as soon as you save. You can also use <b>/botprofile</b>.</p></div>
+          <div class="row">
+            <div class="row-text"><b>Avatar</b><small>PNG, JPEG, GIF or WebP, up to 8 MB. Square images look best.</small></div>
+            <div class="row-control auto bp-avatar-actions">
+              <label class="btn ghost sm" for="bp-file">Choose image</label>
+              <input type="file" id="bp-file" accept="image/png,image/jpeg,image/gif,image/webp" hidden>
+              <button type="button" class="link" id="bp-avatar-reset" hidden>Use the normal avatar</button>
+            </div>
+          </div>
+          <div class="row">
+            <div class="row-text"><b>Name</b><small>Up to 32 characters. Leave it empty to use the normal name.</small></div>
+            <div class="row-control"><input id="bp-nick" maxlength="32" autocomplete="off"></div>
+          </div>
+          <div class="row stack">
+            <div class="row-text"><b>Bio</b><small>Shown on Novel's profile in this server. <span class="bp-credit">“<span id="bp-credit-text"></span>”</span> is always added underneath. <span class="faint" id="bp-count"></span></small></div>
+            <textarea id="bp-bio" maxlength="167" rows="3" placeholder="What Novel does in this server"></textarea>
+          </div>
+          <div class="bp-actions">
+            <button type="button" class="btn ghost sm" id="bp-reset">Reset to normal</button>
+            <button type="button" class="btn sm" id="bp-save" disabled>Save profile</button>
+          </div>
+        </div>
+        <div class="card panel bp-preview-card">
+          <div class="preview-label">Preview</div>
+          <div class="bp-preview">
+            <div class="bp-banner"></div>
+            <img class="bp-av" id="bp-av" alt="">
+            <div class="bp-body">
+              <b id="bp-name"></b>
+              <small id="bp-user"></small>
+              <div class="bp-label">About me</div>
+              <p id="bp-bio-preview"></p>
+            </div>
+          </div>
+          <p class="faint bp-status-note"><svg class="i"><use href="#i-alert"/></svg>The status (Online, Idle, “Watching …”) is the same in every server: Discord only gives a bot one, so only the bot owner can change it.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Verification -->
+    <section data-section="verification" hidden{{ locked('verification') }}>
+      <div class="main-head">
+        <div><h1>Verification</h1><p>Make new members prove they're human before they can see the server.</p></div>
+        <button class="btn sm" data-panel="verify"><svg class="i"><use href="#i-send"/></svg>Post verify panel</button>
+      </div>
+      {{ lockbar('verification') }}
+      <div class="card panel">
+        <div class="panel-head"><h2>Basics</h2></div>
+        {% call row('Method', 'Button is one click; captcha asks for a 6-character code; web signs in on this site, which also lets alt detection compare networks.', cls='auto') %}
+          <div class="segmented">
+            <label><input type="radio" name="verify_method" value="button" data-field="verify_method"><span>Button</span></label>
+            <label><input type="radio" name="verify_method" value="captcha" data-field="verify_method"><span>Captcha</span></label>
+            <label{% if not plan.features.web_verify %} title="Web verification needs Novel Pro"{% endif %}><input type="radio" name="verify_method" value="web" data-field="verify_method"{{ ' disabled' if not plan.features.web_verify }}><span>Web{% if not plan.features.web_verify %} <svg class="i side-lock"><use href="#i-lock"/></svg>{% endif %}</span></label>
+          </div>
+        {% endcall %}
+        <div class="row" id="web-link-row" hidden>
+          <div class="row-text"><b>Verification page</b><small>Members are sent here from the Verify button. It checks their network (VPN, proxy, Tor) and device so alts can be linked. Raw IPs are only visible to Novel staff.</small></div>
+          <div class="row-control"><a class="pill" id="web-link" target="_blank" rel="noopener"></a></div>
+        </div>
+        {% call row('Verify channel', 'Where the verify panel is posted.') %}{{ sel('verify_channel', 'channels') }}{% endcall %}
+        {% call row('Verified role', 'Given once a member verifies. Unlock your channels for this role.') %}{{ sel('verified_role', 'assignable') }}{% endcall %}
+        {% call row('Unverified role', 'Optional. Given on join and removed after verifying.') %}{{ sel('unverified_role', 'assignable') }}{% endcall %}
+        {% call row('Minimum account age', 'Days old a Discord account must be to verify. 0 = no limit.', cls='auto') %}{{ num('min_account_age', 0, 3650) }}{% endcall %}
+      </div>
+      <div class="card panel">
+        <div class="panel-head"><h2>Verify panel</h2><p>Leave blank to use the defaults.</p></div>
+        <div class="row stack"><div class="row-text"><b>Title</b></div><input data-field="verify_panel_title" maxlength="256" placeholder="Verification required"></div>
+        <div class="row stack"><div class="row-text"><b>Description</b></div><textarea data-field="verify_panel_desc" maxlength="2000" placeholder="Welcome! Press the button below to verify and unlock the server."></textarea></div>
+        <div class="preview-wrap"><div class="preview-label">Preview</div><div class="discord" data-preview="verify"></div></div>
+      </div>
+    </section>
+
+    <!-- Alt detection -->
+    <section data-section="alts" hidden{{ locked('alt_detection') }}>
+      <div class="main-head"><div><h1>Alt detection</h1><p>Scores every new member for signs of being a second account or a ban evader.</p></div></div>
+      {{ lockbar('alt_detection') }}
+      <div class="card panel">
+        <div class="panel-head"><h2>Settings</h2></div>
+        {% call row('Scan new members', 'Runs when someone joins and again when they verify.', cls='auto') %}{{ toggle('alt_detection') }}{% endcall %}
+        {% call row('When someone looks like an alt', 'Flag lets them in and reports it. Review holds their verification until staff approve. Block refuses verification.', cls='auto') %}
+          <div class="segmented">
+            <label><input type="radio" name="alt_action" value="flag" data-field="alt_action"><span>Flag</span></label>
+            <label><input type="radio" name="alt_action" value="review" data-field="alt_action"><span>Review</span></label>
+            <label><input type="radio" name="alt_action" value="block" data-field="alt_action"><span>Block</span></label>
+          </div>
+        {% endcall %}
+        {% call row('Risk threshold', 'Score out of 100 that triggers the action. Lower catches more but flags more real people. 50 is a good start.', cls='auto') %}{{ num('alt_threshold', 10, 100) }}{% endcall %}
+        {% call row('Report channel', 'Where alt reports (with Verify / Kick / Ban buttons) are posted. Falls back to the mod log.') %}{{ sel('alt_log_channel', 'channels', 'Use mod log channel') }}{% endcall %}
+        <div class="alt-warn" id="alt-warn" hidden><svg class="i"><use href="#i-alert"/></svg><span></span></div>
+      </div>
+      <div class="card panel">
+        <div class="panel-head"><h2>What's checked</h2><p>Points add up to a risk score. Bans made in your server, including ones from before Novel joined, are remembered and compared against.</p></div>
+        <div class="signals">
+          <div><span class="pill">+35</span>Account less than a day old <small>(+25 under a week, +10 under a month)</small></div>
+          <div><span class="pill">+10</span>Joined within an hour of creating the account</div>
+          <div><span class="pill">+15</span>No profile picture</div>
+          <div><span class="pill">+50</span>Flagged by Discord as a likely spammer</div>
+          <div><span class="pill">+35</span>Name closely matches a banned user</div>
+          <div><span class="pill">+45</span>Same profile picture as a banned user <small>(+20 if it matches another member)</small></div>
+          <div><span class="pill">+60</span>Same network as a banned user <small>(+40 an account in this server, +15 accounts only in other servers)</small></div>
+        </div>
+        <div class="panel-head" style="margin-top:18px"><h2>Web verification only</h2><p>Extra checks when the method is set to Web.</p></div>
+        <div class="signals">
+          <div><span class="pill">+90</span>Same device as a banned user <small>(+60 an account in this server, +60 one banned elsewhere, +40 accounts only in other servers)</small></div>
+          <div><span class="pill">+90</span>Same email inbox as a banned user <small>(+60 an account in this server, +30 other servers)</small></div>
+          <div><span class="pill">+30</span>Same browser fingerprint as another member <small>(cleared cookies or a new browser profile, works through Brave shields)</small></div>
+          <div><span class="pill">+50</span>Verified with an automated browser</div>
+          <div><span class="pill">+40</span>Connected through Tor <small>(+25 VPN or proxy, +20 data center)</small></div>
+          <div><span class="pill">+15</span>IP has a high abuse score</div>
+        </div>
+      </div>
+      <div class="card panel">
+        <div class="panel-head row-head"><div><h2>Recent reports</h2><p>Act on reports from the buttons in Discord.</p></div>
+          <button class="btn ghost xs" id="alts-refresh">Refresh</button></div>
+        <div id="alt-reports"><div class="empty" style="padding:28px">Loading…</div></div>
+      </div>
+    </section>
+
+    <!-- Welcome -->
+    <section data-section="welcome" hidden{{ locked('welcome') }}>
+      <div class="main-head"><div><h1>Welcome &amp; roles</h1><p>Greet new members and hand out roles when they join.</p></div></div>
+      {{ lockbar('welcome') }}
+      <div class="card panel">
+        <div class="panel-head"><h2>Welcome message</h2></div>
+        {% call row('Send a welcome message', 'Posts when someone joins.', cls='auto') %}{{ toggle('welcome_enabled') }}{% endcall %}
+        {% call row('Channel', '') %}{{ sel('welcome_channel', 'channels') }}{% endcall %}
+        <div class="row stack">
+          <div class="row-text"><b>Message</b><small>Click to insert:
+            <span class="tag" data-insert="welcome_message">{mention}</span> <span class="tag" data-insert="welcome_message">{user}</span>
+            <span class="tag" data-insert="welcome_message">{server}</span> <span class="tag" data-insert="welcome_message">{count}</span></small></div>
+          <textarea data-field="welcome_message" maxlength="1500" placeholder="Welcome to **{server}**, {mention}!"></textarea>
+        </div>
+        <div class="preview-wrap"><div class="preview-label">Preview</div><div class="discord" data-preview="welcome"></div></div>
+      </div>
+      <div class="card panel">
+        <div class="panel-head"><h2>Join role</h2></div>
+        {% call row('Auto role', 'Given to every member as soon as they join.') %}{{ sel('autorole', 'assignable') }}{% endcall %}
+      </div>
+    </section>
+
+    <!-- Security log -->
+    <section data-section="security" hidden{{ locked('security_log') }}>
+      <div class="main-head"><div><h1>Security log</h1><p>A running record of who joins, leaves and changes their profile. Raid alerts, anti-spam and low trust scores are posted here too.</p></div></div>
+      {{ lockbar('security_log') }}
+      <div class="card panel">
+        <div class="panel-head"><h2>Where it goes</h2></div>
+        {% call row('Security log channel', 'Keep this private to staff. Nothing is posted until you pick one.') %}{{ sel('security_log_channel', 'channels') }}{% endcall %}
+        {% call row('Joins', 'Account age, the invite they used and who made it, how many times they have rejoined, and accounts on the same device.', cls='auto') %}{{ toggle('log_joins') }}{% endcall %}
+        {% call row('Leaves', 'How long they stayed and the roles they had.', cls='auto') %}{{ toggle('log_leaves') }}{% endcall %}
+        {% call row('Profile changes', 'Username, display name, nickname and avatar changes.', cls='auto') %}{{ toggle('log_profile') }}{% endcall %}
+      </div>
+      <div class="card panel">
+        <div class="panel-head"><h2>New accounts</h2><p>Raid alerts are set under <a href="#antiraid">Anti-raid</a>.</p></div>
+        {% call row('New account', 'Accounts younger than this many days are marked in red.', cls='auto') %}{{ num('new_account_days', 0, 365) }}{% endcall %}
+        <p class="faint" style="font-size:13px;margin:12px 0 0">Seeing which invite was used needs Novel to have the Manage Server permission.</p>
+      </div>
+    </section>
+
+    <!-- Anti-spam -->
+    <section data-section="antispam" hidden{{ locked('anti_spam') }}>
+      <div class="main-head"><div><h1>Anti-spam</h1><p>Stops message floods, copy-paste spam, mass pings and invite or scam links. Members with Manage Messages are never touched.</p></div></div>
+      {{ lockbar('anti_spam') }}
+      <div class="card panel">
+        <div class="panel-head"><h2>Basics</h2></div>
+        {% call row('Anti-spam', 'Watch every message for the things below.', cls='auto') %}{{ toggle('spam_enabled') }}{% endcall %}
+        {% call row('What happens', 'The spam is always deleted. This is what happens to the member as well.') %}
+          <select data-field="spam_action">
+            <option value="delete">Nothing else</option>
+            <option value="warn">Warn them (counts toward warning punishments)</option>
+            <option value="timeout">Time them out</option>
+            <option value="kick">Kick them</option>
+            <option value="ban">Ban them</option>
+          </select>
+        {% endcall %}
+        {% call row('Time-out length', 'Minutes. Only used when the action is a time-out.', cls='auto') %}{{ num('spam_timeout_minutes', 1, 40320) }}{% endcall %}
+        {% call row('Ignore role', 'Members with this role are never checked.') %}{{ sel('spam_ignore_role', 'roles') }}{% endcall %}
+      </div>
+      <div class="card panel">
+        <div class="panel-head"><h2>What counts as spam</h2><p>Set a number to 0 to turn that check off.</p></div>
+        {% call row('Message flood', 'This many messages within 5 seconds.', cls='auto') %}{{ num('spam_rate', 0, 30) }}{% endcall %}
+        {% call row('Repeated messages', 'The same message this many times within 30 seconds, in any channels.', cls='auto') %}{{ num('spam_duplicates', 0, 20) }}{% endcall %}
+        {% call row('Mass pings', 'This many people or roles pinged in one message.', cls='auto') %}{{ num('spam_mentions', 0, 50) }}{% endcall %}
+        {% call row('Invites to other servers', 'Invite links to this server are fine.', cls='auto') %}{{ toggle('spam_invites') }}{% endcall %}
+        {% call row('Links from new members', 'Links posted within this many minutes of joining, which is how most scam bots work.', cls='auto') %}{{ num('spam_link_minutes', 0, 1440) }}{% endcall %}
+        <p class="faint" style="font-size:13px;margin:12px 0 0">Everything Novel does is posted in the security log channel (or the moderation log if there isn't one). It needs Manage Messages, plus Moderate, Kick or Ban Members for those actions.</p>
+      </div>
+    </section>
+
+    <!-- Anti-raid -->
+    <section data-section="antiraid" hidden{{ locked('anti_raid') }}>
+      <div class="main-head"><div><h1>Anti-raid</h1><p>When lots of accounts join at once, Novel turns on raid mode: staff get an alert, and Novel can remove the raid accounts and pause invites until it's over.</p></div></div>
+      {{ lockbar('anti_raid') }}
+      <div class="card panel raid-now" id="raid-now">
+        <div class="raid-state"><span class="status muted" id="raid-badge">Off</span><span id="raid-text">Raid mode is off.</span></div>
+        <button type="button" class="btn ghost sm" id="raid-toggle">Start raid mode</button>
+      </div>
+      <div class="card panel">
+        <div class="panel-head"><h2>Detection</h2></div>
+        {% call row('Raid trigger', 'Joins within 60 seconds that start raid mode. 0 turns detection off (you can still start it by hand).', cls='auto') %}{{ num('raid_threshold', 0, 200) }}{% endcall %}
+        {% call row('Raid mode length', 'Minutes. Everyone who joins in this time is handled as part of the raid.', cls='auto') %}{{ num('raid_minutes', 1, 1440) }}{% endcall %}
+      </div>
+      <div class="card panel">
+        <div class="panel-head"><h2>What happens</h2></div>
+        {% call row('Raid accounts', 'The accounts that set it off, and everyone who joins while raid mode is on.') %}
+          <select data-field="raid_action">
+            <option value="alert">Alert staff only</option>
+            <option value="kick">Kick them</option>
+            <option value="ban">Ban them</option>
+          </select>
+        {% endcall %}
+        {% call row('Only accounts younger than', 'Days. Older accounts are let in even during a raid. 0 means everyone.', cls='auto') %}{{ num('raid_account_days', 0, 3650) }}{% endcall %}
+        {% call row("Pause invites", "Turns off every invite for the length of raid mode (Discord's own pause). Needs Manage Server.", cls='auto') %}{{ toggle('raid_pause_invites') }}{% endcall %}
+      </div>
+    </section>
+
+    <!-- Trust score -->
+    <section data-section="trust" hidden{{ locked('trust') }}>
+      <div class="main-head"><div><h1>Trust score</h1><p>A score from 0 to 100 for every account, from bans in other servers that use Novel, FiveM and anticheat bans, warnings, account age and outside ban lists.</p></div></div>
+      {{ lockbar('trust') }}
+      <div class="card panel">
+        <div class="panel-head"><h2>Look someone up</h2><p>Anyone with a Discord account, in this server or not. You can also use <b>/trust</b>.</p></div>
+        <form class="tr-form" id="tr-form" autocomplete="off">
+          <input id="tr-id" inputmode="numeric" placeholder="User ID, e.g. 80351110224678912">
+          <button class="btn sm" type="submit">Check</button>
+        </form>
+        <div id="tr-result"></div>
+      </div>
+      <div class="card panel">
+        <div class="panel-head"><h2>When someone joins</h2></div>
+        {% call row('Minimum score', 'Accounts scoring under this get the action below. 0 turns it off. 25 catches the worst; 50 is strict.', cls='auto') %}{{ num('trust_min', 0, 100) }}{% endcall %}
+        {% call row('Action') %}
+          <select data-field="trust_action">
+            <option value="flag">Flag them in the security log</option>
+            <option value="kick">Kick them</option>
+            <option value="ban">Ban them</option>
+          </select>
+        {% endcall %}
+        {% call row("Share this server's bans", "Bans here lower an account's score in other Novel servers. They only ever see a count, never this server's name or the ban reason.", cls='auto') %}{{ toggle('trust_share') }}{% endcall %}
+      </div>
+      <div class="card panel">
+        <div class="panel-head"><h2>How it's worked out</h2><p>Clean accounts start at 75. Trusted is 80 and up, Neutral 50 to 79, Risky 25 to 49, Dangerous under 25. The bonuses don't count for accounts with bans or listings.</p></div>
+        <div class="tr-table">
+          <span>Banned in this server</span><b class="neg">−30</b>
+          <span>Banned in other Novel servers</span><b class="neg">−30, then −15 each (up to −60)</b>
+          <span>FiveM bans recorded by Novel</span><b class="neg">−15 each (up to −30)</b>
+          <span>Banned by a FiveM anticheat (Electron, WaveShield, Reaper, FiveGuard)</span><b class="neg">−30 each (up to −60)</b>
+          <span>On an outside ban list (SocialGuard)</span><b class="neg">−30</b>
+          <span>Flagged by Discord as a likely spammer</span><b class="neg">−40</b>
+          <span>Flagged as an alt of a banned account</span><b class="neg">−20</b>
+          <span>Caught by anti-spam or anti-raid</span><b class="neg">−10 each (up to −20)</b>
+          <span>Warnings</span><b class="neg">−3 each (up to −15)</b>
+          <span>Account under a day / week / month old</span><b class="neg">−30 / −20 / −10</b>
+          <span>No profile picture</span><b class="neg">−5</b>
+          <span>Account over 1 / 3 years old</span><b class="pos">+10 / +15</b>
+          <span>Verified in a Novel server</span><b class="pos">+5</b>
+        </div>
+      </div>
+    </section>
+
+    <!-- Moderation -->
+    <section data-section="moderation" hidden{{ locked('moderation') }}>
+      <div class="main-head"><div><h1>Moderation</h1><p>Logging and automatic punishments for warnings.</p></div></div>
+      {{ lockbar('moderation') }}
+      <div class="card panel">
+        <div class="panel-head"><h2>Logging</h2></div>
+        {% call row('Mod log channel', 'Warnings, timeouts, kicks, bans and verifications are logged here.') %}{{ sel('mod_log_channel', 'channels') }}{% endcall %}
+        {% call row('DM members about actions', 'Tell members when they are warned, timed out, kicked or banned.', cls='auto') %}{{ toggle('dm_on_action') }}{% endcall %}
+      </div>
+      <div class="card panel">
+        <div class="panel-head"><h2>Warning escalation</h2><p>What happens automatically when a member reaches a number of warnings. Set 0 to turn a step off.</p></div>
+        {% call row('Time out at', 'Warnings before an automatic timeout.', cls='auto') %}{{ num('warn_timeout_at', 0, 50) }}{% endcall %}
+        {% call row('Timeout length', 'Minutes (max 40320 = 28 days).', cls='auto') %}{{ num('warn_timeout_minutes', 1, 40320) }}{% endcall %}
+        {% call row('Kick at', 'Warnings before an automatic kick.', cls='auto') %}{{ num('warn_kick_at', 0, 50) }}{% endcall %}
+        {% call row('Ban at', 'Warnings before an automatic ban.', cls='auto') %}{{ num('warn_ban_at', 0, 50) }}{% endcall %}
+        <div class="preview-wrap" id="ladder"></div>
+      </div>
+    </section>
+
+    <!-- Tickets -->
+    <section data-section="tickets" hidden{{ locked('tickets') }}>
+      <div class="main-head"><div><h1>Tickets</h1><p>Private support channels between members and your staff.</p></div></div>
+      {{ lockbar('tickets') }}
+      <div class="card panel">
+        <div class="panel-head"><h2>Basics</h2></div>
+        {% call row('Where tickets happen', 'Discord gives each ticket a private channel. Website keeps the whole conversation on the ticket site: members open tickets from the panel or the site, staff reply from the dashboard, and both get DMs.', cls='auto') %}
+          <div class="segmented">
+            <label><input type="radio" name="ticket_mode" value="discord" data-field="ticket_mode"><span>Discord</span></label>
+            <label><input type="radio" name="ticket_mode" value="web" data-field="ticket_mode"><span>Website</span></label>
+          </div>
+        {% endcall %}
+        <div class="row" id="support-link-row" hidden>
+          <div class="row-text"><b>Member support page</b><small>Share this link, or members can use the panel in Discord. New tickets are announced in the transcript log channel.</small></div>
+          <div class="row-control"><a class="pill" id="support-link" target="_blank" rel="noopener"></a></div>
+        </div>
+        <div id="ticket-category-row">
+        {% call row('Ticket category', 'Discord category new ticket channels are created in.') %}{{ sel('ticket_category', 'categories') }}{% endcall %}
+        </div>
+        {% call row('Support role', 'Staff who can see and manage every ticket.') %}{{ sel('support_role', 'roles') }}{% endcall %}
+        {% call row('Transcript log channel', 'Receives an HTML transcript when a ticket closes.') %}{{ sel('ticket_log_chan', 'channels') }}{% endcall %}
+        {% call row('Open tickets per member', '0 = unlimited.', cls='auto') %}{{ num('max_open_tickets', 0, 25) }}{% endcall %}
+        <div class="row">
+          <div class="row-text"><b>Channel name</b><small>Use <span class="tag" data-insert="ticket_name_format">{number}</span> <span class="tag" data-insert="ticket_name_format">{username}</span> <span class="tag" data-insert="ticket_name_format">{type}</span> → <span id="name-preview" class="faint"></span></small></div>
+          <div class="row-control"><input data-field="ticket_name_format" maxlength="50" placeholder="ticket-{number}"></div>
+        </div>
+      </div>
+      <div class="card panel">
+        <div class="panel-head"><h2>Behaviour</h2></div>
+        {% call row('Ping staff on new tickets', 'Mentions the support role in each new ticket.', cls='auto') %}{{ toggle('ticket_ping_staff') }}{% endcall %}
+        {% call row('Ask for a rating', 'DMs the member a 1–5 star rating when their ticket closes.', cls='auto') %}{{ toggle('ticket_ratings') }}{% endcall %}
+        {% call row('DM transcript', 'Sends the member a copy of the conversation when it closes.', cls='auto') %}{{ toggle('ticket_dm_transcript') }}{% endcall %}
+        <div class="row stack"><div class="row-text"><b>Opening message</b><small>Shown in every new ticket, e.g. your support hours.</small></div>
+          <textarea data-field="ticket_open_message" maxlength="1000" placeholder="Our team usually replies within a few hours."></textarea></div>
+      </div>
+      <div class="card panel">
+        <div class="panel-head"><h2>Ticket panel</h2><p>The message members use to open tickets.</p></div>
+        <div class="row stack"><div class="row-text"><b>Title</b></div><input data-field="panel_title" maxlength="256" placeholder="Need help?"></div>
+        <div class="row stack"><div class="row-text"><b>Description</b></div><textarea data-field="panel_description" maxlength="2000" placeholder="Pick a ticket type below and we'll be right with you."></textarea></div>
+        <div class="preview-wrap"><div class="preview-label">Preview</div><div class="discord" data-preview="panel"></div></div>
+        <div class="row">
+          <div class="row-text"><b>Post the panel</b><small>Saved settings and ticket types are used.</small></div>
+          <div class="row-control" style="display:flex;gap:8px;width:420px">
+            <select id="panel-channel" data-source="channels" data-empty="Choose a channel…"></select>
+            <button class="btn sm" data-panel="tickets"><svg class="i"><use href="#i-send"/></svg>Post</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Ticket types -->
+    <section data-section="types" hidden{{ locked('tickets') }}>
+      <div class="main-head"><div><h1>Ticket types</h1><p>Options in the ticket panel's dropdown. Each can add its own staff role. Up to 25.</p></div></div>
+      {{ lockbar('tickets') }}
+      <div class="card panel">
+        <div class="types" id="types"></div>
+        <form class="type-form" id="type-form" autocomplete="off">
+          <input name="emoji" maxlength="10" placeholder="🎫" aria-label="Emoji">
+          <input name="name" maxlength="50" placeholder="Name, e.g. Billing" required aria-label="Name">
+          <input name="description" maxlength="100" placeholder="Short description" aria-label="Description">
+          <select name="support_role" data-source="roles" data-empty="No extra role" aria-label="Extra staff role"></select>
+          <div style="display:flex;gap:8px">
+            <button class="btn sm" type="submit" id="type-submit"><svg class="i"><use href="#i-plus"/></svg>Add</button>
+            <button class="btn ghost sm" type="button" id="type-cancel" hidden>Cancel</button>
+          </div>
+        </form>
+      </div>
+      <p class="faint" style="font-size:13px">Changes to types show up after you re-post the ticket panel.</p>
+    </section>
+    {% endif %}
+  </main>
+</div>
+
+{% if admin %}
+<div class="savebar" id="savebar" role="status">
+  <span>You have unsaved changes</span>
+  <div class="actions">
+    <button class="link" id="reset">Reset</button>
+    <button class="btn sm" id="save">Save changes</button>
+  </div>
+</div>
+{% endif %}
+<div class="modal-bg" id="modal" hidden>
+  <form class="modal card" id="modal-form" autocomplete="off">
+    <h2 id="modal-title"></h2>
+    <p id="modal-text" class="muted"></p>
+    <div id="modal-minutes" hidden>
+      <div class="segmented" style="margin-bottom:12px">
+        <label><input type="radio" name="minutes" value="10"><span>10 min</span></label>
+        <label><input type="radio" name="minutes" value="60" checked><span>1 hour</span></label>
+        <label><input type="radio" name="minutes" value="1440"><span>1 day</span></label>
+        <label><input type="radio" name="minutes" value="10080"><span>1 week</span></label>
+      </div>
+    </div>
+    <input id="modal-reason" maxlength="400" placeholder="Reason">
+    <div class="modal-actions">
+      <button type="button" class="btn ghost sm" id="modal-cancel">Cancel</button>
+      <button type="submit" class="btn sm" id="modal-ok">Confirm</button>
+    </div>
+  </form>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/guild.js?v={{ v }}"></script>
+<script src="/static/inbox.js?v={{ v }}"></script>
+{% endblock %}

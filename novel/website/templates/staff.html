@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Verifications · {{ config.BRAND }}{% endblock %}
+{% block body %}
+<main class="container" style="max-width:1160px">
+  <div class="page-head">
+    <h1>Verifications</h1>
+    <p>Every verification across all servers. Only Novel staff can see this page. Server owners can't.</p>
+  </div>
+
+  <div class="overview-stats" id="day">
+    {% for _ in range(4) %}<div class="skeleton" style="height:88px"></div>{% endfor %}
+  </div>
+
+  <div class="card panel">
+    <div class="vlog-tools">
+      <div class="vlog-search">
+        <svg class="i"><use href="#i-list"/></svg>
+        <input id="q" placeholder="Search by IP, user ID, server ID, device ID, username or server name" autocomplete="off">
+        <button class="icon-btn" id="clear" title="Clear" hidden><svg class="i"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="segmented" id="outcome">
+        <label><input type="radio" name="outcome" value="" checked><span>All</span></label>
+        <label><input type="radio" name="outcome" value="verified"><span>Verified</span></label>
+        <label><input type="radio" name="outcome" value="review"><span>Held</span></label>
+        <label><input type="radio" name="outcome" value="blocked"><span>Blocked</span></label>
+      </div>
+    </div>
+    <div class="vlog-head">
+      <span>User</span><span>Server</span><span>Network</span><span>Risk</span><span>Result</span>
+    </div>
+    <div id="rows"><div class="empty">Loading…</div></div>
+    <div class="vlog-more" id="more" hidden><button class="btn ghost sm" id="more-btn">Load more</button></div>
+  </div>
+  <p class="faint" style="font-size:13px" id="retention"></p>
+</main>
+<div class="drawer-bg" id="drawer-bg"></div>
+<aside class="drawer" id="drawer" aria-hidden="true"></aside>
+{% endblock %}
+{% block scripts %}<script src="/static/staff.js?v={{ v }}"></script>{% endblock %}

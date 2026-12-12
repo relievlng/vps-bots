@@ -1,0 +1,65 @@
+{% from "_plan.html" import lockbar, locked with context %}
+    <!-- Ticket inbox -->
+    <section data-section="inbox" hidden{{ locked('tickets') }}>
+      <div class="main-head">
+        <div><h1>Tickets</h1><p>Answer members, claim tickets and close them. Everything here syncs with Discord.</p></div>
+        <span class="pill" id="inbox-mode"></span>
+      </div>
+      {{ lockbar('tickets') }}
+      <div class="overview-stats" id="inbox-stats">
+        {% for _ in range(4) %}<div class="skeleton" style="height:88px"></div>{% endfor %}
+      </div>
+      <div class="card panel">
+        <div class="list-tools">
+          <div class="segmented" id="inbox-filter">
+            <label><input type="radio" name="inbox-filter" value="active" checked><span>Active</span></label>
+            <label><input type="radio" name="inbox-filter" value="open"><span>Needs reply</span></label>
+            <label><input type="radio" name="inbox-filter" value="mine"><span>Mine</span></label>
+            <label><input type="radio" name="inbox-filter" value="closed"><span>Closed</span></label>
+            <label><input type="radio" name="inbox-filter" value="all"><span>All</span></label>
+          </div>
+          <div class="vlog-search">
+            <svg class="i"><use href="#i-search"/></svg>
+            <input id="inbox-q" placeholder="Search subject, #number, name or user ID" autocomplete="off">
+          </div>
+        </div>
+        <div id="inbox-list"><div class="empty">Loading…</div></div>
+        <div class="vlog-more" id="inbox-more" hidden><button class="btn ghost sm">Load more</button></div>
+      </div>
+    </section>
+
+    <!-- One ticket -->
+    <section data-section="ticket" hidden{{ locked('tickets') }}>
+      <a class="back-link" href="#inbox"><svg class="i"><use href="#i-back"/></svg>All tickets</a>
+      <div id="ticket-view"><div class="empty">Loading…</div></div>
+    </section>
+
+    <!-- Members -->
+    <section data-section="members" hidden{{ locked('moderation') }}>
+      <div class="main-head"><div><h1>Members</h1><p>Look anyone up, see their warnings and tickets, and take action.</p></div></div>
+      {{ lockbar('moderation') }}
+      <div class="overview-stats three" id="members-stats">
+        {% for _ in range(3) %}<div class="skeleton" style="height:88px"></div>{% endfor %}
+      </div>
+      <div class="card panel">
+        <div class="list-tools">
+          <div class="segmented" id="members-filter">
+            <label><input type="radio" name="members-filter" value="all" checked><span>Everyone</span></label>
+            <label><input type="radio" name="members-filter" value="warned"><span>Warned</span></label>
+            <label><input type="radio" name="members-filter" value="unverified"><span>Unverified</span></label>
+          </div>
+          <div class="vlog-search">
+            <svg class="i"><use href="#i-search"/></svg>
+            <input id="members-q" placeholder="Search by name or user ID" autocomplete="off">
+          </div>
+        </div>
+        <div id="members-list"><div class="empty">Loading…</div></div>
+        <div class="vlog-more" id="members-more" hidden><button class="btn ghost sm">Load more</button></div>
+      </div>
+    </section>
+
+    <!-- One member -->
+    <section data-section="member" hidden{{ locked('moderation') }}>
+      <a class="back-link" href="#members"><svg class="i"><use href="#i-back"/></svg>All members</a>
+      <div id="member-view"><div class="empty">Loading…</div></div>
+    </section>

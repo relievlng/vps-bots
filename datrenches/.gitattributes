@@ -1,0 +1,4 @@
+# Windows files keep Windows line endings, also in GitHub's "Download ZIP" (cmd.exe can misread .bat files without them)
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

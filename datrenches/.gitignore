@@ -1,0 +1,23 @@
+# installed packages (npm install puts them back)
+node_modules/
+
+# secrets: bot tokens, the bridge secret, the Tebex key
+.env
+
+# the bots' saved settings, webhooks, evidence, map tiles and bridge zips (data/db.json has webhook addresses)
+data/
+
+# logs, and the relay (cloudflared.exe and its logs, which have the relay's addresses)
+logs/
+*.log
+cloudflared/
+
+# the rules website's build output (node rules-site/build.mjs makes it again)
+rules-site/out/
+
+# moving to another VPS (START.bat / MOVE-TO-NEW-VPS.bat): the move kit holds the bot tokens and must never be
+# committed; MOVED-OUT.txt marks a folder the bots were moved away from; the rest is what START.bat leaves behind
+DaTrenches-move-kit*.zip
+MOVED-OUT.txt
+data.before-move-kit-*/
+.kit-restore-*/
