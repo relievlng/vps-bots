@@ -155,6 +155,12 @@ ICON_FILES = {
     "package":   "package",
     "download":  "download",
     "mail":      "mail",
+    # added 2026-12-13: product panels
+    "view":      "view",
+    "crosshair": "crosshair",
+    "target":    "target",
+    "car":       "car",
+    "move":      "move",
 }
 
 # Other names for the same icons (older panel code uses some of these).

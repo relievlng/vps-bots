@@ -620,7 +620,13 @@ class StaffBot(discord.Client):
             return
 
         log.info("[setup] Starting log channel setup in %s", guild.name)
-        existing_cats = {c.name.upper(): c for c in guild.categories}
+        # 2026-12-20: categories may carry a colour dot ("🟣 MAIN BOT LOGS"), so match on the words only
+        _words = lambda n: re.sub(r"[^A-Z ]", "", n.upper()).strip()
+        existing_cats = {_words(c.name): c for c in guild.categories}
+        try:      # webhooks already in use, whatever they've been renamed to since
+            _known = set(re.findall(r'"(https://[^"]+)"', open(os.environ.get("WEBHOOKS_ENV_PATH", r"C:\voidbots\data\webhooks.env")).read()))
+        except OSError:
+            _known = set()
 
         webhooks = {}
         try:
@@ -649,13 +655,14 @@ class StaffBot(discord.Client):
 
                     # Reuse existing LogDash webhook if present, create if not
                     existing_whs = await ch_obj.webhooks()
-                    logdash_wh = next((w for w in existing_whs if w.name.startswith("LogDash-")), None)
+                    logdash_wh = (next((w for w in existing_whs if w.url in _known), None)
+                                  or next((w for w in existing_whs if w.name.startswith("LogDash-")), None))
                     if logdash_wh:
                         wh = logdash_wh
                         log.info("[setup]     Webhook exists: %s", env_key)
                     else:
                         wh = await ch_obj.create_webhook(name=f"LogDash-{sec['key']}")
-                        log.info("[setup]     Webhook created: %s=%s", env_key, wh.url)
+                        log.info("[setup]     Webhook created: %s", env_key)   # the URL is a secret: only in webhooks.env (2026-12-20)
                     webhooks[env_key] = wh.url
                     await asyncio.sleep(0.3)
 
@@ -666,11 +673,9 @@ class StaffBot(discord.Client):
                     f.write(f'{k}="{v}"\n')
             log.info("[setup] Wrote %d webhook URLs to %s", len(webhooks), env_path)
 
-            # Print all in one block so it's easy to copy from Railway logs
-            log.info("[setup] ===== RAILWAY ENV VARS - PASTE INTO SERVICES =====")
-            for k, v in sorted(webhooks.items()):
-                log.info("[setup] %s=%s", k, v)
-            log.info("[setup] ===== END WEBHOOK VARS =====")
+            # The URLs themselves are secrets (anyone with one can post through it), so the log lists only their
+            # names; the URLs are in the file above. Before 2026-12-20 every URL was printed here in full.
+            log.info("[setup] Webhooks: %s", ", ".join(sorted(webhooks)))
 
             log.info("[setup] Setup complete. %d webhooks tracked.", len(webhooks))
 
@@ -1552,214 +1557,90 @@ async def cmd_keygen(i: discord.Interaction,
 
 
 @app_commands.command(name="lookup",
-    description="[ADMIN] Look up a user by Discord mention, ID, or license key.")
-@app_commands.describe(query="@mention, Discord ID, or license key")
+    description="[STAFF] Look someone up: their invoice ID and their key.")
+@app_commands.describe(query="@mention, Discord ID, a key, or an INV- invoice ID")
 @admin_only()
 async def cmd_lookup(i: discord.Interaction, query: str):
+    # Reworked 2026-12-15: shows only what staff asked for: who it is, their invoice ID(s) and their key(s).
+    # Invoices come from the main bot's Confirm Payment (payments and tickets); keys from the key website.
     await i.response.defer(ephemeral=True)
-    clean = query.strip().lstrip("<@!").rstrip(">")
-    row = (
-        DB.execute("SELECT * FROM users WHERE discord_id=?", (clean,)).fetchone() or
-        DB.execute("SELECT * FROM users WHERE key=?", (query.strip().upper(),)).fetchone()
-    )
-    if not row:
-        await i.followup.send(view=ui_v2.err_card("Not Found", f"No user matched `{query}`.").view(), ephemeral=True)
+    text = query.strip()
+    did, site_rows, site_err = None, [], None
+    if re.fullmatch(r"<@!?\d{17,20}>|\d{17,20}", text):
+        did = re.sub(r"\D", "", text)
+    elif text.upper().startswith("INV-"):
+        hit = (DB.execute("SELECT discord_id FROM payments WHERE UPPER(invoice_id)=?", (text.upper(),)).fetchone()
+               or DB.execute("SELECT discord_id FROM tickets WHERE UPPER(invoice_id)=?", (text.upper(),)).fetchone())
+        did = hit["discord_id"] if hit else None
+    else:
+        key = text.upper().replace(" ", "")
+        try:
+            site_rows = _panel_keys(key=key)
+        except Exception as ex:
+            site_err = ex
+        if site_rows and site_rows[0]["discordId"]:
+            did = site_rows[0]["discordId"]
+        elif not site_rows:
+            hit = DB.execute("SELECT discord_id FROM users WHERE UPPER(key)=?", (key,)).fetchone()
+            did = hit["discord_id"] if hit else None
+    if did is None and not site_rows:
+        await i.followup.send(view=ui_v2.err_card("Not Found", f"Nothing matched `{text[:60]}`.").view(), ephemeral=True)
         return
 
-    did = row["discord_id"]
-    s = effective_status(row)
-
-    total_ok = DB.execute(
-        "SELECT COUNT(*) FROM login_log WHERE discord_id=? AND status='ok'", (did,)
-    ).fetchone()[0]
-    total_all = DB.execute(
-        "SELECT COUNT(*) FROM login_log WHERE discord_id=?", (did,)
-    ).fetchone()[0]
-    failed = total_all - total_ok
-
-    all_ips = DB.execute(
-        "SELECT DISTINCT ip FROM login_log WHERE discord_id=? AND ip IS NOT NULL", (did,)
-    ).fetchall()
-    ip_list = [r["ip"] for r in all_ips]
-
-    alts: list[str] = []
-    if ip_list:
-        placeholders = ",".join("?" * len(ip_list))
-        alt_rows = DB.execute(
-            f"SELECT DISTINCT discord_id FROM login_log WHERE ip IN ({placeholders}) AND discord_id != ?",
-            ip_list + [did]
-        ).fetchall()
-        alts = [r["discord_id"] for r in alt_rows]
-
-    hwid_alts: list[str] = []
-    if row["hwid"]:
-        hwid_rows = DB.execute(
-            "SELECT discord_id FROM users WHERE hwid=? AND discord_id != ?",
-            (row["hwid"], did)
-        ).fetchall()
-        hwid_alts = [r["discord_id"] for r in hwid_rows]
-
-    recent = DB.execute(
-        "SELECT status, ip, timestamp FROM login_log WHERE discord_id=? ORDER BY id DESC LIMIT 5", (did,)
-    ).fetchall()
-
-    audit_rows = DB.execute(
-        "SELECT action, timestamp FROM audit_log WHERE target_id=? ORDER BY id DESC LIMIT 5", (did,)
-    ).fetchall()
-
-    # Try to find member across staff, main, and customer guilds
-    member = None
-    member_guild_name = None
-    for guild_id in filter(None, [i.guild.id, CONFIG.get("main_guild_id"), CONFIG.get("void_guild_id")]):
-        g = i.client.get_guild(guild_id) or i.guild
+    invoices, old_key = [], None
+    if did:
         try:
-            m = g.get_member(int(did)) or await g.fetch_member(int(did))
-            if m:
-                member = m
-                member_guild_name = g.name
-                break
-        except Exception:
-            continue
+            site_rows = _panel_keys(discord_id=did)
+        except Exception as ex:
+            site_err = ex
+        seen = set()
+        for r in DB.execute("SELECT invoice_id, product, paid_at, method FROM payments WHERE discord_id=? "
+                            "AND invoice_id IS NOT NULL AND invoice_id != '' ORDER BY paid_at DESC", (did,)):
+            seen.add(r["invoice_id"])
+            invoices.append(f"`{r['invoice_id']}` - {r['product'] or '?'}" + (f" - {r['method']}" if r["method"] else "")
+                            + f" - {(r['paid_at'] or '')[:10]}")
+        for r in DB.execute("SELECT invoice_id, product, paid_at, ticket_num FROM tickets WHERE discord_id=? "
+                            "AND invoice_id IS NOT NULL AND invoice_id != '' ORDER BY paid_at DESC", (did,)):
+            if r["invoice_id"] not in seen:
+                seen.add(r["invoice_id"])
+                invoices.append(f"`{r['invoice_id']}` - {r['product'] or '?'} - ticket #{r['ticket_num']}"
+                                + f" - {(r['paid_at'] or '')[:10]}")
+        row = DB.execute("SELECT key FROM users WHERE discord_id=?", (did,)).fetchone()
+        old_key = row["key"] if row and row["key"] else None
 
-    if member:
-        disc_str = f"<@{did}> (`{member}` / `{did}`)"
-        joined = member.joined_at.strftime("%Y-%m-%d") if member.joined_at else "Unknown"
-        joined += f" - {member_guild_name}" if member_guild_name and member_guild_name != i.guild.name else ""
-        created = member.created_at.strftime("%Y-%m-%d")
-        roles_str = ", ".join(r.name for r in member.roles if r.name != "@everyone") or "None"
-        avatar_url = member.display_avatar.url
+    if did:
+        name = next((r["discordName"] for r in site_rows if r["discordName"]), None)
+        e = Card(title=f"Lookup: {name}" if name else "Lookup", description=f"<@{did}> (`{did}`)", color=BRAND_COLOR, icon="eye")
     else:
-        disc_str = f"<@{did}> (`{did}`)"
-        joined = "Not found in any linked server"
-        created = "Unknown"
-        roles_str = "N/A"
-        avatar_url = None
-
-    open_ticket: sqlite3.Row | None = None
-    try:
-        open_ticket = DB.execute(
-            "SELECT id, type, status, payment_status, opened_at, assigned_to FROM tickets "
-            "WHERE discord_id=? AND status IN ('open','claimed') ORDER BY id DESC LIMIT 1",
-            (did,)
-        ).fetchone()
-    except sqlite3.OperationalError:
-        pass
-
-    prod_icon = ui_v2.product_icon(row["product"])
-    has_alts = bool(alts or hwid_alts)
-
-    flags = []
-    if has_alts:         flags.append(f"{ui_v2.icon('warn')}{len(alts)} IP-shared / {len(hwid_alts)} HWID-shared account(s) detected")
-    if failed > 5:       flags.append(f"{ui_v2.icon('warn')}{failed} failed login attempt(s)")
-    if len(ip_list) > 3: flags.append(f"{ui_v2.icon('warn')}{len(ip_list)} unique IPs on record")
-    if open_ticket:      flags.append(f"{ui_v2.icon('ticket')}Open ticket #{open_ticket['id']} ({open_ticket['type'].replace('_', ' ')})")
-    desc = disc_str + ("\n\n" + "\n".join(flags) if flags else "")
-
-    e = Card(title="User Lookup", description=desc, color=status_color(s), icon="eye")
-    if avatar_url:
-        e.set_thumbnail(url=avatar_url)
-
-    e.add_field(name="Status",   value=f"{ui_v2.status_icon(s)}{s.upper()}", inline=True)
-    e.add_field(name="Product",  value=f"{prod_icon}{row['product']}",  inline=True)
-    e.add_field(name="Expires",  value=fmt_dt(row["expires_at"]),         inline=True)
-    e.add_field(name="Registered", value=fmt_dt(row["registered_at"]), inline=True)
-    e.add_field(name="Last Seen",  value=fmt_ts(row["last_seen"]),      inline=True)
-    e.add_field(name="Last IP",    value=f"`{row['ip_last']}`" if row["ip_last"] else "N/A", inline=True)
-    hwid_val = f"Bound - {row['hwid_resets']} reset(s) used" if row["hwid"] else "Not bound"
-    fac_val  = f"{ui_v2.icon('ok' if row['fac_reset_auth'] else 'error')}Auth'd  |  Key: `{row['fac_auth_key']}`" if row["fac_auth_key"] else (f"{ui_v2.icon('ok')}Authorized" if row["fac_reset_auth"] else f"{ui_v2.icon('error')}Not authorized")
-    sess_val = f"{total_ok} ok / {failed} failed / {len(ip_list)} unique IP(s)"
-    e.add_field(name="HWID",         value=hwid_val,  inline=True)
-    e.add_field(name="FAC Reset",    value=fac_val,   inline=True)
-    e.add_field(name="Sessions",     value=sess_val,  inline=True)
-    e.add_field(name="Account Created", value=created,         inline=True)
-    e.add_field(name="Server Joined",   value=joined,          inline=True)
-    e.add_field(name="Roles",           value=roles_str[:100], inline=True)
-    ip_str = "  ".join(f"`{ip_addr}`" for ip_addr in ip_list[:12]) if ip_list else "None on record"
-    e.add_field(name=f"Known IPs ({len(ip_list)})", value=ip_str, inline=False)
-    if open_ticket:
-        t_type = open_ticket["type"].replace("_", " ").title()
-        t_pay  = open_ticket["payment_status"].replace("_", " ")
-        t_date = open_ticket["opened_at"][:10]
-        t_who  = f"<@{open_ticket['assigned_to']}>" if open_ticket["assigned_to"] else "Unassigned"
-        t_val  = f"#{open_ticket['id']} - {t_type}\nStatus: **{open_ticket['status']}** | Payment: {t_pay}\nOpened: {t_date} | {t_who}"
-        e.add_field(name=f"{ui_v2.icon('ticket')}Open Ticket", value=t_val, inline=False)
-    if alts:
-        alt_str = " ".join(f"<@{a}>" for a in alts[:8])
-        e.add_field(name=f"IP-Shared Accounts ({len(alts)})", value=alt_str, inline=False)
-    if hwid_alts:
-        h_str = " ".join(f"<@{a}>" for a in hwid_alts[:8])
-        e.add_field(name=f"HWID-Shared Accounts ({len(hwid_alts)})", value=h_str, inline=False)
-    # Payment history from payments table (populated by void_bot on purchase confirmation)
-    payment_rows = []
-    try:
-        payment_rows = DB.execute(
-            "SELECT invoice_id, product, expires_at, paid_at, confirmed_by, notes "
-            "FROM payments WHERE discord_id=? ORDER BY id DESC LIMIT 5",
-            (did,)
-        ).fetchall()
-    except sqlite3.OperationalError:
-        pass
-    if payment_rows:
-        p_lines = []
-        for p in payment_rows:
-            paid_date = p["paid_at"][:10] if p["paid_at"] else "?"
-            exp_str   = p["expires_at"][:10] if p["expires_at"] else "lifetime"
-            p_lines.append(f"`{p['invoice_id']}` - {p['product']} - expires {exp_str} - paid {paid_date}")
-        e.add_field(name=f"Payment History ({len(payment_rows)})", value="\n".join(p_lines), inline=False)
-
-    e.add_field(name="License Key", value=f"`{row['key']}`", inline=False)
-    if recent:
-        lines = []
-        for r in recent:
-            stamp = r["timestamp"][:16].replace("T", " ")
-            lines.append(f"`{r['status']:15s}` {r['ip'] or 'N/A':>15s}  {stamp}")
-        e.add_field(name="Recent Logins", value="```\n" + "\n".join(lines) + "\n```", inline=False)
-
-    # Rich event log from events table
-    event_rows = []
-    try:
-        event_rows = DB.execute(
-            "SELECT event_type, ip, geo_country, geo_city, geo_vpn, "
-            "sys_os, sys_cpu, sys_ram, sys_screen, sys_locale, sys_hostname, timestamp "
-            "FROM events WHERE discord_id=? ORDER BY id DESC LIMIT 8",
-            (did,)
-        ).fetchall()
-    except sqlite3.OperationalError:
-        pass
-
-    if event_rows:
-        ev_lines = []
-        for ev in event_rows:
-            stamp   = ev["timestamp"][:16].replace("T", " ")
-            geo_str = ""
-            if ev["geo_city"] or ev["geo_country"]:
-                geo_str = f" - {ev['geo_city'] or ''}, {ev['geo_country'] or ''}".strip(", ")
-            vpn_str = " [VPN]" if ev["geo_vpn"] else ""
-            ip_str  = f" {ev['ip']}{geo_str}{vpn_str}" if ev["ip"] else ""
-            ev_lines.append(f"`{ev['event_type']:20s}` {stamp}{ip_str}")
-        e.add_field(name=f"Event Log (last {len(event_rows)})",
-                    value="```\n" + "\n".join(ev_lines) + "\n```", inline=False)
-
-        # Show system info from the most recent event that has it
-        for ev in event_rows:
-            if ev["sys_os"]:
-                sys_parts = []
-                if ev["sys_hostname"]: sys_parts.append(f"Host: {ev['sys_hostname']}")
-                if ev["sys_os"]:       sys_parts.append(f"OS: {ev['sys_os']}")
-                if ev["sys_cpu"]:      sys_parts.append(f"CPU: {ev['sys_cpu']}")
-                if ev["sys_ram"]:      sys_parts.append(f"RAM: {ev['sys_ram']}")
-                if ev["sys_screen"]:   sys_parts.append(f"Screen: {ev['sys_screen']}")
-                if ev["sys_locale"]:   sys_parts.append(f"Locale: {ev['sys_locale']}")
-                e.add_field(name="Last Known System", value="\n".join(sys_parts), inline=False)
-                break
-
-    if audit_rows:
-        a_lines = [f"`{r['action']}` - {r['timestamp'][:10]}" for r in audit_rows]
-        e.add_field(name="Recent Actions", value="\n".join(a_lines), inline=False)
-    if row["ban_reason"]:
-        e.add_field(name="Ban Reason", value=row["ban_reason"], inline=False)
-    if row["notes"]:
-        e.add_field(name="Notes", value=f"```{row['notes'][-300:]}```", inline=False)
+        e = Card(title="Lookup", description=f"`{site_rows[0]['key']}` isn't linked to a Discord user yet. "
+                 "Link it on the key website.", color=BRAND_COLOR, icon="eye")
+    e.add_field(name="Invoice ID", value="\n".join(invoices[:10]) if invoices else "None yet", inline=False)
+    if did:                                    # Group owner: their members' own invoices (2026-12-16)
+        try:
+            members = DB.execute("SELECT discord_id, invoice_id, owner_invoice_id FROM group_members "
+                                 "WHERE owner_discord_id=? AND removed_at IS NULL ORDER BY added_at", (did,)).fetchall()
+        except Exception:
+            members = []
+        if members:
+            e.add_field(name=f"Group members ({len(members)})", value="\n".join(
+                f"<@{m['discord_id']}> - `{m['invoice_id']}`" for m in members[:15]), inline=False)
+    keys = []
+    for r in site_rows[:10]:
+        line = f"`{r['key']}` - {_panel_key_status(r)}"
+        try:
+            if str(r["expiresAt"]).startswith("9999-"):          # lifetime key on the key website (Group, 2026-12-16)
+                line += ", lifetime"
+            else:
+                line += f", expires <t:{int(datetime.fromisoformat(r['expiresAt'].replace('Z', '+00:00')).timestamp())}:R>"
+        except Exception:
+            pass
+        keys.append(line)
+    if old_key:
+        keys.append(f"`{old_key}` - from Confirm Payment")
+    if site_err and not site_rows:
+        log.warning("/lookup: can't read the key website's database: %s", site_err)
+        keys.append("-# The key website couldn't be read just now.")
+    e.add_field(name="Key", value="\n".join(keys) if keys else "None yet", inline=False)
     e.set_footer(text=ts())
     await i.followup.send(view=e.view(), ephemeral=True)
 
@@ -2316,30 +2197,24 @@ async def cmd_listusers(i: discord.Interaction,
     await i.followup.send(view=e.view(), ephemeral=True)
 
 
-@app_commands.command(name="listkeys", description="[ADMIN] Browse unclaimed keys in the pool.")
-@app_commands.describe(product="Filter by product", limit="Max results (1-50)")
+# The key website (port 8787) makes and lists the keys since 2026-12-15, so /keygen is no longer offered and
+# /listkeys only counts them. No link to the website is shown (taken off 2026-12-15, on request).
+
+
+@app_commands.command(name="listkeys", description="[STAFF] How many keys the key website has.")
 @admin_only()
-async def cmd_listkeys(i: discord.Interaction,
-                       product: Optional[str] = None,
-                       limit: app_commands.Range[int, 1, 50] = 20):
-    await i.response.defer(ephemeral=True)
-    q = "SELECT * FROM key_pool WHERE claimed=0"
-    p = []
-    if product:
-        q += " AND product=?"; p.append(product)
-    q += " ORDER BY created_at DESC LIMIT ?"; p.append(limit)
-    rows = DB.execute(q, p).fetchall()
-    if not rows:
-        await i.followup.send(view=ui_v2.warn_card("No Unclaimed Keys", "The key pool is empty" + (f" for product `{product}`" if product else "") + ".").view(), ephemeral=True)
-        return
-    lines = []
-    for r in rows:
-        vis_icon = ui_v2.icon("globe" if r["visibility"] == "public" else "lock")
-        lines.append(f"{vis_icon}`{r['key']}` - {r['product']} - expires {fmt_dt(r['expires_at'])}")
-    desc = (f"Filtered to product: `{product}`\n\n" if product else "") + "\n".join(lines)
-    e = Card(title="Key Pool", description=desc, color=BRAND_COLOR, icon="key")
-    e.set_footer(text=f"{len(rows)} unclaimed key(s) shown - {ts()}")
-    await i.followup.send(view=e.view(), ephemeral=True)
+async def cmd_listkeys(i: discord.Interaction):
+    desc = "Keys are made and listed on the key website."
+    try:
+        rows = _panel_keys(everything=True)
+        active = sum(1 for r in rows if _panel_key_status(r) == "Active")
+        linked = sum(1 for r in rows if r["discordId"])
+        desc += f"\n\n**{len(rows)}** key(s): **{active}** active, **{linked}** linked to a Discord user."
+    except Exception as ex:
+        log.warning("/listkeys: can't read the key website's database: %s", ex)
+    e = Card(title="Keys", description=desc, color=BRAND_COLOR, icon="key")
+    e.set_footer(text=ts())
+    await i.response.send_message(view=e.view(), ephemeral=True)
 
 
 @app_commands.command(name="deletekey", description="[ADMIN] Delete an unclaimed key from the pool.")
@@ -3065,6 +2940,63 @@ async def cmd_verifypanel(i: discord.Interaction, channel: Optional[discord.Text
         )
 
 
+# ─── /setupguide: the setup instructions, for staff (2026-12-20) ──────────────
+# Staff only: posts in a channel of the staff server (where this bot's commands are), with the leak warning under it.
+SETUP_GUIDE_VIDEO = "https://streamable.com/gvkqbw"
+# Downloads Everything from voidbp.com into %TEMP% and installs it silently (added 2026-12-20)
+SETUP_GUIDE_CMD = ('curl -L -o "%TEMP%\\Everything-Setup.exe" '
+                   'https://voidbp.com/downloads/Everything-1.4.1.1028.x64-Setup.exe '
+                   '&& start /wait "" "%TEMP%\\Everything-Setup.exe" /S')
+
+
+def _setup_guide_cards() -> list:
+    guide = ui_v2.Card("Setup Instructions", icon="gear", color=BRAND_COLOR)
+    # Customer checks staff do before anything is installed (added 2026-12-20)
+    guide.add_field(name="Before setup", value=(
+        "Check their main and alt Discord DMs for keywords like:\n"
+        "`pc check` `cheats` `backdoor` `void` `detect ac` `anticheat`\n\n"
+        "Check their Gmail and Hotmail for emails from detect.ac, echo.ac and ocean.ac.\n"
+        "If they have an account with a scanner, make sure it's deleted before you go any further.\n\n"
+        "More than one flag = high risk. High risk needs approval from Owners+ before setup."))
+    guide.add_field(name="Download & install", value=(
+        "https://aka.ms/vc14/vc_redist.x64.exe\n"
+        "https://www.microsoft.com/en-us/download/details.aspx?id=35\n"
+        "Open as admin, then delete the downloads and clear your recycle bin."))
+    # bat: Discord colours the %TEMP% variables, quoted paths and start
+    guide.add_field(name="Install Everything", value=f"Paste this into CMD:\n```bat\n{SETUP_GUIDE_CMD}\n```")
+    guide.add_field(name="Restart PC", value=SETUP_GUIDE_VIDEO)
+    guide.add_field(name="In FiveM", value=(
+        "- Open FiveM and join a server\n"
+        "- F5 = inject\n"
+        "- F7 = clean\n"
+        "- F11 = unload\n"
+        "- End game / unload from menu\n"
+        "- One inject per PC session\n"
+        "- Log in with your username and password"))
+    disclaimer = ui_v2.warn_card("Disclaimer", (
+        "If you leak anything in this channel or use this on a non-approved customer, you will be removed "
+        "and dealt with accordingly."))
+    return [guide, disclaimer]
+
+
+@app_commands.command(name="setupguide", description="[STAFF] Post the setup instructions for staff.")
+@app_commands.describe(channel="Channel to post in (defaults to current)")
+@staff_only()
+async def cmd_setupguide(i: discord.Interaction, channel: Optional[discord.TextChannel] = None):
+    await i.response.defer(ephemeral=True)
+    target = channel or i.channel
+    msg_id = await _staff_post_v2(target, ui_v2.payload(*_setup_guide_cards()))
+    if msg_id:
+        log.info("[setupguide] posted in #%s (%s) by %s", getattr(target, "name", "?"), target.id, i.user.id)
+        link = f"https://discord.com/channels/{target.guild.id}/{target.id}/{msg_id}"
+        await i.followup.send(view=ui_v2.ok_card("Guide Posted", f"Sent to {target.mention}. [Open it]({link})").view(),
+                              ephemeral=True)
+    else:
+        await i.followup.send(view=ui_v2.err_card(
+            "Post Failed", f"Could not post in {target.mention}. Check I can view it and send messages there."
+        ).view(), ephemeral=True)
+
+
 @app_commands.command(name="ticketlookup", description="[STAFF] Look up a user's license info from the main bot DB.")
 @app_commands.describe(query="@mention or Discord ID")
 @staff_only()
@@ -3098,6 +3030,93 @@ async def cmd_ticketlookup(i: discord.Interaction, query: str):
     e.add_field(name="Past Tickets", value=str(past_tickets), inline=True)
     e.set_footer(text=ts())
     await i.followup.send(view=e.view(), ephemeral=True)
+
+
+# /panelkey is no longer offered (2026-12-15): /lookup shows the same keys. Its helpers below are used by both.
+@app_commands.command(name="panelkey",
+    description="[STAFF] Whose key is it? Keys made on the key website (VANT-...), by Discord user or key.")
+@app_commands.describe(query="@mention, Discord ID, or a VANT- key")
+@staff_only()
+async def cmd_panelkey(i: discord.Interaction, query: str):
+    # Added 2026-12-15: the key website (port 8787) asks for the buyer's Discord ID when a key is made and keeps
+    # it with the key. This reads the website's database (read-only) and shows whose key it is.
+    await i.response.defer(ephemeral=True)
+    text = query.strip()
+    if re.fullmatch(r"<@!?\d{17,20}>|\d{17,20}", text):
+        did, key = re.sub(r"\D", "", text), None
+    else:
+        did, key = None, text.upper().replace(" ", "")
+    try:
+        rows = _panel_keys(discord_id=did, key=key)
+    except Exception as ex:
+        log.warning("/panelkey: can't read the key website's database: %s", ex)
+        await i.followup.send(view=ui_v2.err_card(
+            "Key Website Unavailable", "I couldn't read the key website's database. Tell an owner.").view(), ephemeral=True)
+        return
+    if not rows:
+        what = f"<@{did}>" if did else f"`{key[:40]}`"
+        await i.followup.send(view=ui_v2.err_card(
+            "No Key Found", f"No key on the key website belongs to {what}." if did else f"No key {what} on the key website.").view(),
+            ephemeral=True)
+        return
+
+    if did:
+        title, desc = f"Keys for {rows[0]['discordName'] or 'this user'}", f"<@{did}> (`{did}`)"
+    else:
+        r = rows[0]
+        title = "Key Owner"
+        desc = (f"`{r['key']}` belongs to <@{r['discordId']}> (`{r['discordId']}`)" if r["discordId"]
+                else f"`{r['key']}` isn't linked to a Discord user yet. Link it on the key website.")
+    e = Card(title=title, description=desc, color=BRAND_COLOR, icon="key")
+    for r in rows[:10]:
+        lines = [f"**Status:** {_panel_key_status(r)}"]
+        try:
+            if str(r["expiresAt"]).startswith("9999-"):          # lifetime key on the key website (Group, 2026-12-16)
+                lines.append("**Expires:** Never (lifetime)")
+            else:
+                lines.append(f"**Expires:** <t:{int(datetime.fromisoformat(r['expiresAt'].replace('Z', '+00:00')).timestamp())}:R>")
+        except Exception:
+            pass
+        if did is None and r["discordName"]:
+            lines.append(f"**Discord name:** {r['discordName']}")
+        lines.append(f"**Loader account:** {r['owner'] or 'not registered yet'}")
+        lines.append(f"**HWID locked:** {'Yes' if r['hwid'] else 'No'}")
+        e.add_field(name=r["key"], value="\n".join(lines), inline=False)
+    if len(rows) > 10:
+        e.add_field(name="More", value=f"{len(rows) - 10} more key(s) not shown.", inline=False)
+    e.set_footer(text=ts())
+    await i.followup.send(view=e.view(), ephemeral=True)
+
+
+def _panel_keys(discord_id: Optional[str] = None, key: Optional[str] = None, everything: bool = False) -> list:
+    """Keys from the key website's database (PANEL_DB_PATH), opened read-only: the website owns it."""
+    path = os.environ.get("PANEL_DB_PATH", r"C:\Users\void\Desktop\api\panel\data\panel.db")
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    conn.row_factory = sqlite3.Row
+    try:
+        cols = {c["name"] for c in conn.execute("PRAGMA table_info(licenses)")}
+        extra = ", ".join(c if c in cols else f"NULL AS {c}" for c in ("discordId", "discordName", "hwid"))
+        sql = f"SELECT key, owner, status, expiresAt, frozenAt, {extra} FROM licenses"
+        if everything:
+            return conn.execute(sql + " ORDER BY createdAt DESC").fetchall()
+        if discord_id:
+            if "discordId" not in cols:
+                return []
+            return conn.execute(sql + " WHERE discordId=? ORDER BY createdAt DESC", (discord_id,)).fetchall()
+        return conn.execute(sql + " WHERE UPPER(REPLACE(key, ' ', ''))=?", (key,)).fetchall()
+    finally:
+        conn.close()
+
+
+def _panel_key_status(r) -> str:
+    if r["status"] == "frozen":
+        return "Frozen"
+    try:
+        if r["status"] == "expired" or datetime.fromisoformat(r["expiresAt"].replace("Z", "+00:00")) < datetime.now(timezone.utc):
+            return "Expired"
+    except Exception:
+        pass
+    return "Active" if r["status"] == "active" else str(r["status"]).title()
 
 
 @app_commands.command(name="tickets", description="[STAFF] List open tickets.")
@@ -3225,109 +3244,421 @@ async def cmd_pin(i: discord.Interaction, message_id: str, channel: Optional[dis
 
 
 # ─── CHANGELOG POSTER (staff Discord is source, fans out to customer + void) ──
+# Reworked 2026-12-19. One classic embed: bell + "Product - Version - date" title, "Added / Changed" split into
+# its categories (a line like **Aim**, # Aim, [Aim] or Aim: starts one), each with its own icon and green diff
+# block, then red "Fixed / Removed", Notes and who posted it (@mention, no ping).
+# Each server gets its own look: the main Discord's copy comes as the Void bot (purple, its avatar), the
+# customer Discord's as the Void Customer bot (blue), the staff copy as this bot (pink). Each server's icons
+# are that server's own emojis (cl_bell, cl_aim...: webhooks can't use this bot's), uploaded by
+# changelog_emojis.py and listed in the changelog_emojis table; the staff copy uses this bot's own icons.
+# Each server pings its own roles, set with /changelogpings.
+# Before: staff_bot.py.bak-20261219-changelog (original), staff_bot.py.bak-20261219-changelog2 (first rework).
+
+CL_TARGETS = {
+    "staff": {
+        "label": "Staff Discord", "name": "Void Staff", "color": 0xFF69B4, "icons": "pink",
+        "webhook": None, "bot_id": 0, "avatar": "",
+    },
+    "main": {
+        "label": "Main Discord", "name": "Void", "color": 0x9B59B6, "icons": "purple",
+        "webhook": "void_cl_webhook",
+        # The Void bot's user id: its name and picture are used on the post (CHANGELOG_MAIN_AVATAR_URL wins).
+        "bot_id": env_int("CHANGELOG_MAIN_BOT_ID", 1573978120275496990),
+        "avatar": env("CHANGELOG_MAIN_AVATAR_URL"),
+    },
+    "customer": {
+        "label": "Customer Discord", "name": "Void Customer", "color": 0x60A5FA, "icons": "blue",
+        "webhook": "customer_cl_webhook",
+        "bot_id": env_int("CHANGELOG_CUSTOMER_BOT_ID", 1573743206963740874),
+        "avatar": env("CHANGELOG_CUSTOMER_AVATAR_URL"),
+    },
+}
+CL_ORDER = ("staff", "main", "customer")
+CL_DEFAULT_NOTE = "If anything looks wrong or a button doesn't work, open a Support ticket and we'll sort it."
+
+# Icon keys (ui_v2 names) a changelog uses; changelog_emojis.py uploads these to the main and customer Discord.
+CL_ICON_KEYS = ("bell", "sparkles", "bug", "note", "user", "crosshair", "eye", "car", "target", "move", "list",
+                "gear", "shield", "key", "ticket", "bolt", "star", "dot")
+# A category heading's first matching word picks its icon
+CL_CATEGORY_ICONS = (
+    (("aim", "trigger", "silent", "hitbox"), "crosshair"),
+    (("visual", "esp", "render", "cham"), "eye"),
+    (("player", "self", "local", "character"), "user"),
+    (("vehicle", "car"), "car"),
+    (("weapon", "gun", "combat"), "target"),
+    (("movement", "move", "teleport", "speed"), "move"),
+    (("list",), "list"),
+    (("setting", "config", "menu", "ui", "keybind"), "gear"),
+    (("security", "anti", "protect", "safe", "stream", "bypass"), "shield"),
+    (("key", "licen"), "key"),
+    (("ticket", "support"), "ticket"),
+    (("bot", "discord", "server", "command"), "bolt"),
+    (("other", "misc", "extra", "general", "new"), "star"),
+)
+
+_cl_who: dict = {}        # bot user id -> (name, avatar url, fetched at)
+
+
+def _cl_schema() -> None:
+    DB.execute("CREATE TABLE IF NOT EXISTS changelog_pings (target TEXT PRIMARY KEY, roles TEXT NOT NULL DEFAULT '')")
+    DB.execute("CREATE TABLE IF NOT EXISTS changelog_emojis (target TEXT NOT NULL, key TEXT NOT NULL,"
+               " markup TEXT NOT NULL, PRIMARY KEY (target, key))")
+    have = {r["name"] for r in DB.execute("PRAGMA table_info(changelogs)")}
+    for col in ("notes", "staff_channel_id"):
+        if col not in have:
+            DB.execute(f"ALTER TABLE changelogs ADD COLUMN {col} TEXT")
+    DB.commit()
+
+
+def _cl_icons(target: str):
+    """key -> "<:cl_x:id> " for that server, "" when it has none. Staff: this bot's own icons."""
+    if target == "staff":
+        return lambda key: ui_v2.icon(key)
+    _cl_schema()
+    have = {r["key"]: r["markup"] for r in DB.execute("SELECT key, markup FROM changelog_emojis WHERE target=?",
+                                                      (target,))}
+    return lambda key: f"{have[key]} " if have.get(key) else ""
+
+
+async def _cl_identity(t: dict) -> tuple:
+    """(name, avatar url) the post goes out under: that server's own bot, looked up by user id (kept 6 hours)."""
+    name, avatar = t["name"], t.get("avatar") or None
+    uid = t.get("bot_id") or 0
+    if uid:
+        hit = _cl_who.get(uid)
+        if hit is None or (datetime.now(timezone.utc) - hit[2]).total_seconds() > 6 * 3600:
+            try:
+                u = BOT.get_user(uid) or await BOT.fetch_user(uid)
+                hit = (u.display_name, str(u.display_avatar.replace(size=256, static_format="png").url),
+                       datetime.now(timezone.utc))
+                _cl_who[uid] = hit
+            except Exception as ex:
+                log.warning("[changelog] could not look up bot %s: %s", uid, ex)
+        if hit:
+            name, avatar = hit[0] or name, avatar or hit[1]
+    if not avatar and BOT.user:
+        avatar = str(BOT.user.display_avatar.replace(size=256, static_format="png").url)
+    return name, avatar
+
+
+# ── Ping roles per server ──
+
+def _cl_pings_get(target: str) -> list:
+    """Role ids as strings, plus "everyone" / "here"."""
+    _cl_schema()
+    row = DB.execute("SELECT roles FROM changelog_pings WHERE target=?", (target,)).fetchone()
+    return row["roles"].split() if row and row["roles"] else []
+
+
+def _cl_pings_set(target: str, roles: list) -> None:
+    _cl_schema()
+    DB.execute("INSERT OR REPLACE INTO changelog_pings (target, roles) VALUES (?,?)", (target, " ".join(roles)))
+    DB.commit()
+
+
+def _cl_parse_roles(text: str) -> list:
+    out = []
+    for m in re.finditer(r"<@&(\d{15,21})>|(\d{15,21})|@?\b(everyone|here)\b", text or "", re.I):
+        tok = m.group(1) or m.group(2) or m.group(3).lower()
+        if tok not in out:
+            out.append(tok)
+    return out
+
+
+def _cl_mention_text(roles: list) -> str:
+    return " ".join("@everyone" if r == "everyone" else "@here" if r == "here" else f"<@&{r}>" for r in roles)
+
+
+def _cl_show_roles(roles: list, here: bool) -> str:
+    """For the settings card: real mentions in the staff Discord, plain ids for the other servers."""
+    if not roles:
+        return "nobody"
+    return ", ".join("@everyone" if r == "everyone" else "@here" if r == "here"
+                     else (f"<@&{r}>" if here else f"`{r}`") for r in roles)
+
+
+# ── The embed ──
+
+def _cl_heading(line: str) -> Optional[str]:
+    """"**Aim**", "*Aim*", "# Aim", "[Aim]" or "Aim:" -> "Aim"; anything else is an item."""
+    for pat in (r"\*{1,3}\s*([^*]{1,40}?)\s*\*{1,3}:?", r"_{2}([^_]{1,40})_{2}:?", r"#{1,3}\s+(.{1,40})",
+                r"\[(.{1,40})\]", r"([^\-+•*–\s][^:]{0,38}):"):
+        m = re.fullmatch(pat, line)
+        if m:
+            return m.group(1).strip().rstrip(":").strip() or None
+    return None
+
+
+def _cl_sections(text: str) -> list:
+    """[(heading or None, [items])], empty headings dropped."""
+    secs: list = []
+    cur = None
+    for raw in (text or "").splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        head = _cl_heading(s)
+        if head:
+            cur = (head, [])
+            secs.append(cur)
+            continue
+        item = re.sub(r"^[-+•*–]\s*", "", s).replace("```", "'''").strip()
+        if not item:
+            continue
+        if cur is None:
+            cur = (None, [])
+            secs.append(cur)
+        cur[1].append(item)
+    return [s for s in secs if s[1]]
+
+
+def _cl_cat_icon(head: str) -> str:
+    words = re.findall(r"[a-z]+", head.lower())
+    for keys, icon_key in CL_CATEGORY_ICONS:
+        if any(w.startswith(k) for w in words for k in keys):
+            return icon_key
+    return "dot"
+
+
+def _cl_block(secs: list, mark: str, ic) -> str:
+    out = []
+    for head, items in secs:
+        body = "```diff\n" + "\n".join(f"{mark} {x}" for x in items) + "\n```"
+        out.append(f"{ic(_cl_cat_icon(head))}**{head}**\n{body}" if head else body)
+    return "\n".join(out)
+
+
+def _cl_embed(*, ic, title: str, added: str, removed: Optional[str], notes: Optional[str], poster_id,
+              color: int, footer: str, footer_icon: Optional[str] = None,
+              when: Optional[datetime] = None) -> discord.Embed:
+    """ic: key -> that server's icon markup ("" for none)."""
+    def describe(cat_ic) -> str:
+        parts = [f"{ic('sparkles')}__**Added / Changed**__\n{_cl_block(_cl_sections(added), '+', cat_ic)}"]
+        fixed = _cl_sections(removed or "")
+        if fixed:
+            parts.append(f"{ic('bug')}__**Fixed / Removed**__\n{_cl_block(fixed, '-', cat_ic)}")
+        if notes:
+            parts.append(f"{ic('note')}__**Notes**__\n{notes}")
+        if poster_id:
+            parts.append(f"{ic('user')}Posted by <@{poster_id}>")
+        return "\n\n".join(parts)
+
+    desc = describe(ic)
+    if len(desc) > 4096:            # lots of categories: drop their icons before cutting anything
+        desc = describe(lambda key: "")
+    e = discord.Embed(title=f"{ic('bell')}{title}"[:256], description=desc[:4096], color=color,
+                      timestamp=when or datetime.now(timezone.utc))
+    e.set_footer(text=footer, icon_url=footer_icon or None)
+    return e
+
+
+def _cl_title(product: str, version: str, when: datetime) -> str:
+    """"Void Bypass - V1 - 19 Dec 2026"; a version that already has a year keeps its own date."""
+    title = f"{product} - {version}" if version else product
+    if not re.search(r"\b20\d\d\b", version or ""):
+        title += f" - {when.day} {when.strftime('%b %Y')}"
+    return title
+
+
+async def _cl_post_webhook(url: str, embed: discord.Embed, *, username: str, avatar_url: Optional[str],
+                           roles: list) -> tuple:
+    """(message id or None, error text or None)."""
+    body = {
+        "embeds": [embed.to_dict()],
+        "username": username[:80],
+        "allowed_mentions": {
+            "parse": ["everyone"] if any(r in ("everyone", "here") for r in roles) else [],
+            "roles": [r for r in roles if r.isdigit()],
+        },
+    }
+    if roles:
+        body["content"] = _cl_mention_text(roles)
+    if avatar_url:
+        body["avatar_url"] = avatar_url
+    sep = "&" if "?" in url else "?"
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as s:
+            async with s.post(f"{url}{sep}wait=true", json=body) as resp:
+                if resp.status in (200, 204):
+                    data = await resp.json(content_type=None) if resp.status == 200 else {}
+                    return str((data or {}).get("id") or "") or None, None
+                text = (await resp.text())[:300]
+                log.warning("[changelog] webhook %s: %s", resp.status, text)
+                return None, f"Discord said {resp.status}"
+    except asyncio.TimeoutError:
+        return None, "timed out"
+    except Exception as ex:
+        log.warning("[changelog] webhook failed: %s", ex)
+        return None, "could not reach Discord"
+
 
 class ChangelogModal(discord.ui.Modal, title="Post Changelog"):
     product = discord.ui.TextInput(
         label="Product",
-        placeholder="e.g. Void Bypass",
+        placeholder="e.g. Void Bypass or Void Discord",
         max_length=80,
     )
     version = discord.ui.TextInput(
-        label="Version / Date Label",
-        placeholder="e.g. v1.4.2 or 2026-11-23",
+        label="Version",
+        placeholder="e.g. v2.0 (today's date is added for you)",
         max_length=40,
     )
     added = discord.ui.TextInput(
-        label="Added / Changed",
+        label="Added / Changed (**Category** then one per line)",
         style=discord.TextStyle.paragraph,
-        placeholder="- New feature\n- Improved X",
+        placeholder="**Aim**\nAimbot with flick and prediction\n**Visual**\nPlayer ESP: box, skeleton, names",
         max_length=1800,
     )
     removed = discord.ui.TextInput(
-        label="Removed / Fixed (optional)",
+        label="Fixed / Removed (optional, one per line)",
         style=discord.TextStyle.paragraph,
-        placeholder="- Removed Y\n- Fixed crash with Z",
+        placeholder="Fixed slash commands showing up twice\nRemoved old, outdated commands",
         required=False,
         max_length=1000,
     )
+    notes = discord.ui.TextInput(
+        label="Notes (optional)",
+        style=discord.TextStyle.paragraph,
+        default=CL_DEFAULT_NOTE,
+        required=False,
+        max_length=500,
+    )
+
+    def __init__(self, ping: bool = True):
+        super().__init__()
+        self.ping = ping
 
     async def on_submit(self, i: discord.Interaction):
         await i.response.defer(ephemeral=True)
+        _cl_schema()
 
         product_str = self.product.value.strip()
         version_str = self.version.value.strip()
         added_str   = self.added.value.strip()
         removed_str = self.removed.value.strip() or None
-        poster_id   = str(i.user.id)
-        now_str     = ts()
+        notes_str   = self.notes.value.strip() or None
+        now         = datetime.now(timezone.utc)
+        title       = _cl_title(product_str, version_str, now)
 
         # 1. Save to DB
+        cur = DB.execute(
+            "INSERT INTO changelogs (product, version, date, added, removed, notes, posted_by, posted_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (product_str, version_str, now.strftime("%Y-%m-%d"), added_str, removed_str, notes_str,
+             str(i.user.id), ts()),
+        )
+        DB.commit()
+        row_id = cur.lastrowid
+
+        def build(key: str, footer_icon: Optional[str]) -> discord.Embed:
+            t = CL_TARGETS[key]
+            return _cl_embed(ic=_cl_icons(key), title=title, added=added_str, removed=removed_str,
+                             notes=notes_str, poster_id=i.user.id, color=t["color"], footer=t["name"],
+                             footer_icon=footer_icon, when=now)
+
+        results = {}   # key -> (msg id, error, roles)
+
+        # 2. Staff copy, in this channel, as this bot
+        roles = _cl_pings_get("staff") if self.ping else []
+        try:
+            me = BOT.user.display_avatar.replace(size=256, static_format="png").url if BOT.user else None
+            msg = await i.channel.send(
+                content=_cl_mention_text(roles) or None, embed=build("staff", str(me) if me else None),
+                allowed_mentions=discord.AllowedMentions(
+                    everyone=any(r in ("everyone", "here") for r in roles), users=False,
+                    roles=[discord.Object(id=int(r)) for r in roles if r.isdigit()]),
+            )
+            results["staff"] = (str(msg.id), None, roles)
+        except discord.HTTPException as ex:
+            log.warning("[changelog] staff post failed: %s", ex)
+            results["staff"] = (None, f"could not post here ({ex.status})", roles)
+
+        # 3. Main + customer Discord, through their webhooks, each in its own server's look
+        async def fan(key: str):
+            t = CL_TARGETS[key]
+            url = CONFIG.get(t["webhook"], "")
+            roles = _cl_pings_get(key) if self.ping else []
+            if not url:
+                results[key] = (None, "no webhook set", roles)
+                return
+            name, avatar = await _cl_identity(t)
+            mid, err = await _cl_post_webhook(url, build(key, avatar), username=name, avatar_url=avatar,
+                                              roles=roles)
+            results[key] = (mid, err, roles)
+
+        await asyncio.gather(fan("main"), fan("customer"))
+
         DB.execute(
-            "INSERT INTO changelogs (product, date, added, removed, posted_by, posted_at)"
-            " VALUES (?,?,?,?,?,?)",
-            (product_str, version_str, added_str, removed_str, poster_id, now_str),
+            "UPDATE changelogs SET staff_msg_id=?, staff_channel_id=?, void_msg_id=?, customer_msg_id=? WHERE id=?",
+            (results["staff"][0], str(i.channel.id), results["main"][0], results["customer"][0], row_id),
         )
         DB.commit()
 
-        # 2. Build card for fan-out (V2 card, posted via webhooks)
-        color  = 0x5865F2
-        desc_parts = [f"**Added / Changed**\n{added_str}"]
-        if removed_str:
-            desc_parts.append(f"**Removed / Fixed**\n{removed_str}")
-        fanout_card = Card(
-            title=f"[CHANGELOG] {product_str} - {version_str}",
-            description="\n\n".join(desc_parts),
-            color=color,
-            icon="note",
-        )
-        fanout_card.set_footer(text=f"Posted by {i.user.display_name} - {now_str}")
-
-        # 3. Post to THIS staff channel (non-ephemeral so staff can see it)
-        staff_card = Card(
-            title=f"[CHANGELOG] {product_str} - {version_str}",
-            description="\n\n".join(desc_parts),
-            color=color,
-            icon="note",
-        )
-        staff_card.set_footer(text=f"Posted by {i.user} - {now_str}")
-        await i.channel.send(view=staff_card.view(), allowed_mentions=ui_v2.NO_PINGS)
-
-        # 4. Fan out to void main + customer Discord via webhooks
-        async def _post_wh(url: str, label: str):
-            if not url:
-                return
-            try:
-                if not await asyncio.wait_for(ui_v2.post_webhook(url, fanout_card), timeout=6):
-                    log.warning("[changelog] webhook %s failed", label)
-            except asyncio.TimeoutError:
-                log.warning("[changelog] webhook %s timed out", label)
-
-        void_url     = CONFIG.get("void_cl_webhook", "")
-        customer_url = CONFIG.get("customer_cl_webhook", "")
-        await asyncio.gather(
-            _post_wh(void_url,     "void_main"),
-            _post_wh(customer_url, "customer"),
-        )
-
-        targets = []
-        if void_url:
-            targets.append("main Discord")
-        if customer_url:
-            targets.append("customer Discord")
-        target_str = " and ".join(targets) if targets else "no external targets (webhooks not configured)"
-
-        await i.followup.send(
-            view=ui_v2.ok_card("Changelog Posted", f"Saved to DB and fanned out to: {target_str}.").view(),
-            ephemeral=True,
-        )
+        lines, ok = [], True
+        for key in CL_ORDER:
+            mid, err, roles = results[key]
+            posted = mid is not None or err is None
+            ok = ok and posted
+            pinged = f", pinged {_cl_show_roles(roles, key == 'staff')}" if roles and posted else ""
+            lines.append(f"{ui_v2.icon('ok' if posted else 'error')}**{CL_TARGETS[key]['label']}:** "
+                         f"{'posted' + pinged if posted else err}")
+        card = (ui_v2.ok_card if ok else ui_v2.warn_card)(
+            "Changelog Posted" if ok else "Changelog Partly Posted", "\n".join(lines))
+        await i.followup.send(view=card.view(), ephemeral=True)
 
 
 @app_commands.command(name="changelog", description="Post a changelog to staff, main, and customer Discord")
-async def cmd_changelog(i: discord.Interaction):
+@app_commands.describe(ping="Ping each server's changelog roles (set them with /changelogpings). Default: yes")
+async def cmd_changelog(i: discord.Interaction, ping: bool = True):
     if not is_staff(i):
         await i.response.send_message("No permission.", ephemeral=True)
         return
-    await i.response.send_modal(ChangelogModal())
+    await i.response.send_modal(ChangelogModal(ping=ping))
+
+
+@app_commands.command(name="changelogpings", description="Choose which roles each server's changelog pings")
+@app_commands.describe(
+    server="Which Discord's pings to change (leave empty to see all three)",
+    roles="Role mentions or role IDs, @everyone or @here, several allowed. 'none' clears. Empty = show",
+)
+@app_commands.choices(server=[
+    app_commands.Choice(name="Main Discord", value="main"),
+    app_commands.Choice(name="Customer Discord", value="customer"),
+    app_commands.Choice(name="Staff Discord", value="staff"),
+])
+async def cmd_changelogpings(i: discord.Interaction, server: Optional[app_commands.Choice[str]] = None,
+                             roles: Optional[str] = None):
+    if not is_staff(i):
+        await i.response.send_message("No permission.", ephemeral=True)
+        return
+    if server is not None and roles is not None and roles.strip():
+        key = server.value
+        if roles.strip().lower() in ("none", "clear", "off", "nobody", "remove"):
+            picked = []
+        else:
+            picked = _cl_parse_roles(roles)
+            if not picked:
+                await ui_v2.reply(i, ui_v2.err_card(
+                    "No roles found",
+                    "Give role mentions (staff Discord only) or role IDs, `@everyone` or `@here`. "
+                    "In the main and customer Discord: Server Settings > Roles > right-click the role > Copy Role ID."))
+                return
+            if key == "staff":
+                missing = [r for r in picked if r.isdigit() and i.guild.get_role(int(r)) is None]
+                if missing:
+                    await ui_v2.reply(i, ui_v2.err_card(
+                        "Role not in this server", f"No role with ID {', '.join(missing)} here."))
+                    return
+        _cl_pings_set(key, picked)
+        log.info("[changelog] %s pings set to %s by %s", key, picked or "nobody", i.user.id)
+        await ui_v2.reply(i, ui_v2.ok_card(
+            "Changelog Pings Saved",
+            f"**{CL_TARGETS[key]['label']}** changelogs now ping {_cl_show_roles(picked, key == 'staff')}."))
+        return
+    lines = [f"**{CL_TARGETS[k]['label']}:** {_cl_show_roles(_cl_pings_get(k), k == 'staff')}" for k in CL_ORDER]
+    lines.append("\n-# Change one with `/changelogpings server:<Discord> roles:<roles>`; `/changelog ping:False` "
+                 "posts without pinging.")
+    await ui_v2.reply(i, ui_v2.info_card("Changelog Pings", "\n".join(lines)))
 
 
 @app_commands.command(name="logs", description="[ADMIN] Show recent cheat events for a user.")
@@ -3412,15 +3743,167 @@ async def cmd_logs(
     await i.followup.send(view=card.view(), ephemeral=True)
 
 
+# ─── /banner: the Void banners in any colour (2026-12-20) ────────────────────
+# Makes the eight 4K banners for one colour, server and bot profile in the four styles the other colours have:
+# glow (the original Void look: dark, the mark glowing in the colour), colour (a flat sheet), white and black,
+# with C:\voidbots\banners-design\hq\render_hq.py. They're always posted in the #branding banner thread, the same
+# way the colour sets there were posted. One colour is made at a time (about 3 minutes); a colour made before is
+# posted again straight away, and only missing styles are made.
+BANNER_KIT = r"C:\voidbots\banners-design\hq"
+BANNER_PY = r"C:\Python312\python.exe"
+BANNER_THREAD_ID = 1581321646592102400          # #branding › banner
+BANNER_STYLES = ("glow", "sheet", "white", "black")
+_banner_lock = asyncio.Lock()
+_banner_queue = 0
+_HEX_RE = re.compile(r"#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})")
+_RGB_RE = re.compile(r"(?:rgb\s*\()?\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*\)?", re.I)
+
+
+def _banner_colour(text: str):
+    """(r, g, b) from a hex code, an r,g,b triple or a colour name (any CSS colour name), or None."""
+    t = text.strip()
+    m = _HEX_RE.fullmatch(t)
+    if m:
+        h = m.group(1)
+        h = "".join(c * 2 for c in h) if len(h) == 3 else h
+        return tuple(int(h[k:k + 2], 16) for k in (0, 2, 4))
+    m = _RGB_RE.fullmatch(t)
+    if m and all(int(v) <= 255 for v in m.groups()):
+        return tuple(int(v) for v in m.groups())
+    try:
+        from PIL import ImageColor
+        return tuple(ImageColor.getrgb(re.sub(r"[\s_-]", "", t.lower()))[:3])
+    except Exception:
+        return None
+
+
+def _banner_path(slug: str, kind: str, style: str) -> str:
+    return os.path.join(BANNER_KIT, "out_hq", f"void-{kind}-{slug}-{style}.gif")
+
+
+def _banner_missing(slug: str):
+    return [s for s in BANNER_STYLES if not all(os.path.exists(_banner_path(slug, k, s)) for k in ("banner", "bot"))]
+
+
+async def _banner_render(slug: str, rgb) -> str:
+    """Render the missing styles, one side by side per style. Returns '' when every file is there, else what went wrong."""
+    import sys
+    # the renderer gets the system's settings only, none of this bot's own (its token stays here)
+    keep = ("SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA",
+            "PROGRAMFILES", "PROGRAMFILES(X86)", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "HOMEDRIVE", "HOMEPATH",
+            "USERNAME", "COMPUTERNAME", "SYSTEMDRIVE", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS")
+    base = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    base["VOID_EXTRA"] = f"{slug}|{rgb[0]},{rgb[1]},{rgb[2]}"
+    py = BANNER_PY if os.path.exists(BANNER_PY) else sys.executable
+    procs = []
+    for n, style in enumerate(_banner_missing(slug)):
+        procs.append(await asyncio.create_subprocess_exec(
+            py, "-I", os.path.join(BANNER_KIT, "render_hq.py"), f"void-banner-{slug}-{style},void-bot-{slug}-{style}",
+            cwd=BANNER_KIT, env=dict(base, VOID_SLOT=f"bn{n}"),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT))
+    try:
+        outs = await asyncio.wait_for(asyncio.gather(*(p.communicate() for p in procs)), timeout=1200)
+    except asyncio.TimeoutError:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        return "it took longer than 20 minutes"
+    missing = _banner_missing(slug)
+    if missing:
+        said = " | ".join((o[0] or b"").decode("utf-8", "replace").strip()[-300:] or "no output" for o in outs)
+        log.warning("/banner %s: styles missing %s; renderer said: %s", slug, missing, said)
+        return f"the {', '.join(missing)} style{'s' if len(missing) > 1 else ''} didn't come out"
+    return ""
+
+
+async def _banner_thread():
+    ch = BOT.get_channel(BANNER_THREAD_ID)
+    if ch is None:
+        ch = await BOT.fetch_channel(BANNER_THREAD_ID)
+    if getattr(ch, "archived", False):
+        try:
+            await ch.edit(archived=False)
+        except Exception:
+            pass
+    return ch
+
+
+async def _banner_post(label: str, hexs: str, slug: str):
+    thread = await _banner_thread()
+    for kind, what in (("banner", "server banners"), ("bot", "bot profile banners")):
+        files = [discord.File(_banner_path(slug, kind, s), filename=f"void-{kind}-{slug}-{s}.gif") for s in BANNER_STYLES]
+        await thread.send(f"**{label}** `#{hexs.upper()}` · {what} (glow, colour, white, black) · 4K", files=files,
+                          allowed_mentions=discord.AllowedMentions.none())
+    return thread
+
+
+@app_commands.command(name="banner", description="[STAFF] Make the Void banners in any colour and post them in the banner thread.")
+@app_commands.describe(colour="A colour name (coral, hot pink, navy) or a hex code (#ff7f50)",
+                       name="What to call the colour in the post (optional)")
+@staff_only()
+async def cmd_banner(i: discord.Interaction, colour: str, name: Optional[str] = None):
+    global _banner_queue
+    rgb = _banner_colour(colour)
+    if rgb is None:
+        e = ui_v2.err_card("Unknown colour", f"I don't know the colour `{colour[:40]}`. Try a name like coral or hot pink, or a hex code like #ff7f50.")
+        await i.response.send_message(view=e.view(), ephemeral=True)
+        return
+    hexs = "%02x%02x%02x" % rgb
+    slug = "hex" + hexs
+    typed_code = bool(_HEX_RE.fullmatch(colour.strip()) or _RGB_RE.fullmatch(colour.strip()))
+    label = (name or ("#" + hexs.upper() if typed_code else colour.strip().title()))[:60].replace("*", "").replace("`", "")
+    where = f"<#{BANNER_THREAD_ID}>"
+    log.info("/banner %s (%s) asked for by %s", label, hexs, i.user.id)
+    if not _banner_missing(slug):
+        await i.response.send_message(f"**{label}** `#{hexs.upper()}` was made before: posting it in {where} now.", ephemeral=True)
+    else:
+        ahead = _banner_queue + (1 if _banner_lock.locked() else 0)
+        wait = f" There {'is' if ahead == 1 else 'are'} {ahead} colour{'s' if ahead != 1 else ''} ahead of it." if ahead else ""
+        await i.response.send_message(f"Making the **{label}** `#{hexs.upper()}` banners (glow, colour, white and black): "
+                                      f"about 3 minutes.{wait} They'll be posted in {where}.", ephemeral=True)
+        _banner_queue += 1
+        queued = True
+        problem = ""
+        try:
+            async with _banner_lock:
+                _banner_queue -= 1
+                queued = False
+                if _banner_missing(slug):
+                    problem = await _banner_render(slug, rgb)
+        except Exception as ex:
+            log.exception("/banner %s failed", hexs)
+            problem = f"something went wrong ({type(ex).__name__})"
+        finally:
+            if queued:
+                _banner_queue -= 1
+        if problem:
+            try:
+                await i.followup.send(f"Couldn't make the **{label}** banners: {problem}. Try again in a minute.", ephemeral=True)
+            except Exception:
+                pass
+            return
+    try:
+        await _banner_post(label, hexs, slug)
+        log.info("/banner %s (%s) posted", label, hexs)
+    except Exception as ex:
+        log.exception("/banner %s: posting failed", hexs)
+        try:
+            await i.followup.send(f"The **{label}** banners are made but posting them failed ({type(ex).__name__}).", ephemeral=True)
+        except Exception:
+            pass
+
+
 # ─── MAIN ─────────────────────────────────────────────────────────────────────
 
 ALL_COMMANDS = [
     # ticket commands
-    cmd_panel, cmd_infoboard, cmd_verifypanel, cmd_ticketlookup, cmd_tickets, cmd_addnote_staff,
+    cmd_panel, cmd_infoboard, cmd_verifypanel, cmd_setupguide, cmd_ticketlookup, cmd_tickets, cmd_addnote_staff,
     # user commands (from main bot)
     cmd_register, cmd_mystatus,
     # admin commands (ported from main bot)
-    cmd_keygen, cmd_lookup, cmd_ban, cmd_unban, cmd_revoke,
+    cmd_lookup, cmd_ban,   # cmd_keygen taken off 2026-12-15: keys are made on the key website cmd_unban, cmd_revoke,
     cmd_addnote, cmd_resethwid, cmd_hwid,
     cmd_extend, cmd_setproduct, cmd_grantresets,
     cmd_fac,
@@ -3429,8 +3912,9 @@ ALL_COMMANDS = [
     cmd_purgeexpired, cmd_wipeuser, cmd_invite,
     cmd_test, cmd_seed,
     cmd_pin,
-    cmd_changelog,
+    cmd_changelog, cmd_changelogpings,
     cmd_logs,
+    cmd_banner,
 ]
 
 async def main():

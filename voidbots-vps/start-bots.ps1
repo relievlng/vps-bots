@@ -47,6 +47,12 @@ try {
 try {
     $running = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" | ForEach-Object { $_.CommandLine })
     $shared = @{}   # names of the settings loaded so far for the void, staff and customer bots
+    # The log webhooks the staff bot made go in first, so the void bot gets its cheat-log webhooks too.
+    # A value set in a bot's own .env file still wins (an empty NAME= line there clears it).
+    foreach ($kv in @(Read-BotEnv 'C:\voidbots\data\webhooks.env')) {
+        [System.Environment]::SetEnvironmentVariable($kv[0], $kv[1].Trim('"', "'"), 'Process')
+        $shared[$kv[0]] = $true
+    }
     foreach ($b in $bots) {
         $own = @(Read-BotEnv $b.Env)
         if (-not $b.Own) {

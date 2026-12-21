@@ -39,7 +39,7 @@ function Jobs() {
 
 const ACTION_LABEL: Record<string, string> = {
   login: "Logged in", login_denied: "Login refused", "github.push": "GitHub push",
-  "bot.token_show": "Showed a bot token", "bot.token_copy": "Copied a bot token",
+  "bot.token_show": "Showed a bot token", "screens.view": "Viewed screens", "screens.control": "Took control of a screen", "bot.token_copy": "Copied a bot token",
 };
 
 function Audit() {

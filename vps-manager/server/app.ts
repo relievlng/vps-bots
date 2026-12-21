@@ -13,6 +13,7 @@ import { admin } from "./routes/admin";
 import { pub } from "./routes/public";
 import { deploy } from "./routes/deploy";
 import { move } from "./routes/move";
+import { screens } from "./routes/screens";
 import { AgentError } from "./lib/agent";
 import { enforceBilling } from "./lib/billing";
 
@@ -46,6 +47,7 @@ export function createApp() {
   api.route("/", bots);
   api.route("/", subs);
   api.route("/", deploy);
+  api.route("/", screens);
   api.all("*", (c) => c.json({ error: "Not found" }, 404));
   app.route("/api", api);
 

@@ -82,75 +82,6 @@
       "restartAfterUpdate": true
     },
     {
-      "id": "da-trenches",
-      "name": "Da Trenches",
-      "description": "Da Trenches main, staff and faction bots, the FiveM bridge and the relay tunnel.",
-      "language": "node",
-      "kind": "bot",
-      "path": "C:\\datrenches-bot",
-      "components": [
-        {
-          "name": "Program (all 3 bots)",
-          "key": "program",
-          "image": "node.exe",
-          "parentCommandLine": "*C:\\datrenches-bot\\logs\\bot.log*"
-        },
-        {
-          "name": "Main bot",
-          "image": "node.exe",
-          "parentCommandLine": "*C:\\datrenches-bot\\logs\\bot.log*",
-          "statusFile": "data\\bot-status.json",
-          "statusKey": "main",
-          "restart": "& .\\scripts\\restart-one.ps1 -Bot main",
-          "token": { "file": ".env", "key": "DISCORD_TOKEN" }
-        },
-        {
-          "name": "Staff bot",
-          "image": "node.exe",
-          "parentCommandLine": "*C:\\datrenches-bot\\logs\\bot.log*",
-          "statusFile": "data\\bot-status.json",
-          "statusKey": "staff",
-          "restart": "& .\\scripts\\restart-one.ps1 -Bot staff",
-          "token": { "file": ".env", "key": "LOGS_BOT_TOKEN" }
-        },
-        {
-          "name": "Faction bot",
-          "image": "node.exe",
-          "parentCommandLine": "*C:\\datrenches-bot\\logs\\bot.log*",
-          "statusFile": "data\\bot-status.json",
-          "statusKey": "faction",
-          "restart": "& .\\scripts\\restart-one.ps1 -Bot faction",
-          "token": { "file": ".env", "key": "FACTION_BOT_TOKEN" }
-        },
-        {
-          "name": "FiveM relay",
-          "image": "cloudflared.exe",
-          "commandLine": "*C:\\datrenches-bot\\cloudflared\\*",
-          "optional": true
-        }
-      ],
-      "actions": {
-        "start": "& .\\scripts\\vps.ps1 -Action Start -NoPause",
-        "stop": "& .\\scripts\\vps.ps1 -Action Stop -NoPause",
-        "restart": "Restart-BotTask -TaskName 'DaTrenchesBots' -Script 'C:\\datrenches-bot\\run-bot.ps1' -Orphans '*C:\\datrenches-bot\\logs\\bot.log*'"
-      },
-      "logs": [
-        "logs\\bot.log",
-        "logs\\relay-runner.log",
-        "cloudflared\\relay.log"
-      ],
-      "git": {
-        "branch": "main"
-      },
-      "afterUpdate": "if ($ChangedFiles -match '^package(-lock)?\\.json$') { npm install --omit=dev --no-audit --no-fund }",
-      "restartAfterUpdate": true,
-      "payment": {
-        "file": "data\\payment-mode.json",
-        "notice": "Payment was not received. Please contact the bot owner @pmxl for assistance."
-      },
-      "links": []
-    },
-    {
       "id": "voidbots",
       "name": "VoidBots",
       "description": "Void, staff, customer and media bots (Python).",
@@ -164,28 +95,40 @@
           "image": "python.exe",
           "commandLine": "*voidbots-v2-update\\void_bot.py*",
           "restart": "[void](Stop-ProcessTree -Name 'python.exe' -CommandLine '*voidbots-v2-update\\void_bot.py*'); Start-Sleep 2; & C:\\voidbots\\start-bots.ps1 -Only void_bot",
-          "token": { "file": "C:\\voidbots\\void.env", "key": "VOID_TOKEN" }
+          "token": {
+            "file": "C:\\voidbots\\void.env",
+            "key": "VOID_TOKEN"
+          }
         },
         {
           "name": "Staff bot",
           "image": "python.exe",
           "commandLine": "*voidbots-v2-update\\staff_bot.py*",
           "restart": "[void](Stop-ProcessTree -Name 'python.exe' -CommandLine '*voidbots-v2-update\\staff_bot.py*'); Start-Sleep 2; & C:\\voidbots\\start-bots.ps1 -Only staff_bot",
-          "token": { "file": "C:\\voidbots\\staff.env", "key": "DISCORD_TOKEN" }
+          "token": {
+            "file": "C:\\voidbots\\staff.env",
+            "key": "DISCORD_TOKEN"
+          }
         },
         {
           "name": "Customer bot",
           "image": "python.exe",
           "commandLine": "*voidbots-v2-update\\customer_bot.py*",
           "restart": "[void](Stop-ProcessTree -Name 'python.exe' -CommandLine '*voidbots-v2-update\\customer_bot.py*'); Start-Sleep 2; & C:\\voidbots\\start-bots.ps1 -Only customer_bot",
-          "token": { "file": "C:\\voidbots\\customer.env", "key": "DISCORD_TOKEN" }
+          "token": {
+            "file": "C:\\voidbots\\customer.env",
+            "key": "DISCORD_TOKEN"
+          }
         },
         {
           "name": "Media bot",
           "image": "python.exe",
           "commandLine": "*voidbots-v2-update\\media_bot.py*",
           "restart": "[void](Stop-ProcessTree -Name 'python.exe' -CommandLine '*voidbots-v2-update\\media_bot.py*'); Start-Sleep 2; & C:\\voidbots\\start-bots.ps1 -Only media_bot",
-          "token": { "file": "C:\\voidbots\\media.env", "key": "MEDIA_TOKEN" }
+          "token": {
+            "file": "C:\\voidbots\\media.env",
+            "key": "MEDIA_TOKEN"
+          }
         }
       ],
       "actions": {
@@ -203,6 +146,32 @@
         "branch": "main"
       },
       "afterUpdate": "if ($ChangedFiles -contains 'requirements.txt') { & C:\\Python312\\python.exe -m pip install --disable-pip-version-check -r requirements.txt }",
+      "restartAfterUpdate": true
+    },
+    {
+      "id": "rz-gang",
+      "name": "RZ Gang",
+      "description": "RZ Server Gang bot: tickets, embeds, announcements, moderation (discord.js).",
+      "language": "node",
+      "kind": "bot",
+      "path": "C:\\Users\\wink\\Downloads\\void tmf bot",
+      "components": [
+        {
+          "name": "Bot",
+          "image": "node.exe",
+          "commandLine": "*void tmf bot*src\\index.js*"
+        }
+      ],
+      "actions": {
+        "start": "Start-Process -FilePath 'node' -ArgumentList 'src/index.js' -WorkingDirectory 'C:\\Users\\wink\\Downloads\\void tmf bot' -RedirectStandardOutput 'C:\\Users\\wink\\Downloads\\void tmf bot\\logs\\bot.log' -RedirectStandardError 'C:\\Users\\wink\\Downloads\\void tmf bot\\logs\\bot-err.log' -WindowStyle Hidden",
+        "stop": "[void](Stop-ProcessTree -Name 'node.exe' -CommandLine '*void tmf bot*src\\index.js*')",
+        "restart": "[void](Stop-ProcessTree -Name 'node.exe' -CommandLine '*void tmf bot*src\\index.js*'); Start-Sleep 2; Start-Process -FilePath 'node' -ArgumentList 'src/index.js' -WorkingDirectory 'C:\\Users\\wink\\Downloads\\void tmf bot' -RedirectStandardOutput 'C:\\Users\\wink\\Downloads\\void tmf bot\\logs\\bot.log' -RedirectStandardError 'C:\\Users\\wink\\Downloads\\void tmf bot\\logs\\bot-err.log' -WindowStyle Hidden"
+      },
+      "logs": [
+        "logs\\bot.log",
+        "logs\\bot-err.log"
+      ],
+      "afterUpdate": "if ($ChangedFiles -match '^package(-lock)?\\.json$') { npm install --omit=dev --no-audit --no-fund }",
       "restartAfterUpdate": true
     }
   ]

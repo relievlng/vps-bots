@@ -1,0 +1,14 @@
+# Settings, data and logs stay on the VPS (settings are in C:\voidbots\*.env)
+.env
+*.env
+data/
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.bak*
+*.prev*
+__pycache__/
+*.pyc
+# The old KeyLock v4 bot: has a Discord token written in it
+bot.py

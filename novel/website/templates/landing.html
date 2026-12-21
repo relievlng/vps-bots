@@ -2,24 +2,23 @@
 {% block title %}{{ config.BRAND_FULL }} - {{ config.TAGLINE }}{% endblock %}
 {% block body %}
 <section class="hero" style="position:relative">
-  <div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-bottom:24px">
+  <div class="hero .glow" aria-hidden="true"></div>
+  <div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-bottom:28px">
     <span class="pill"><span class="dot {{ 'on' if stats else '' }}"></span>{{ 'Online' if stats else 'Offline right now' }}{% if stats and stats.latency_ms %} · {{ stats.latency_ms }} ms{% endif %}</span>
     {% if season == 'christmas' %}<span class="pill xmas-pill"><svg class="i"><use href="#i-tree"/></svg>Happy holidays</span>{% endif %}
   </div>
-  <h1>{{ config.BRAND_FULL }}</h1>
-  <p>Verification, moderation, tickets and FiveM player details for your Discord server, all set up from one dashboard.</p>
+  <h1>The <span class="accent">#1 FiveM</span><br>server bot.</h1>
+  <p>Verification, moderation, tickets and FiveM player details for your Discord, all set up from one dashboard.</p>
   <div class="actions">
-    <a class="btn" href="{{ config.INVITE_URL }}" target="_blank" rel="noopener">Add to Discord</a>
+    <a class="btn primary" href="{{ config.INVITE_URL }}" target="_blank" rel="noopener">Add to Discord &rarr;</a>
     <a class="btn ghost" href="{{ '/servers' if user else '/login' }}">{{ 'Open dashboard' if user else 'Log in' }}</a>
   </div>
-  {% if stats %}
-  <div class="stat-strip">
-    <span><b>{{ '{:,}'.format(stats.guilds) }}</b> server{{ '' if stats.guilds == 1 else 's' }}</span>
-    <span><b>{{ '{:,}'.format(stats.members) }}</b> members</span>
-    <span><b>{{ '{:,}'.format(stats.verified) }}</b> verified</span>
-    <span><b>{{ '{:,}'.format(stats.tickets_total) }}</b> tickets handled</span>
+  <div class="feat-chips">
+    <div class="feat-chip"><div class="feat-chip-icon"><svg class="i"><use href="#i-shield"/></svg></div>Verification</div>
+    <div class="feat-chip"><div class="feat-chip-icon"><svg class="i"><use href="#i-ticket"/></svg></div>Tickets</div>
+    <div class="feat-chip"><div class="feat-chip-icon"><svg class="i"><use href="#i-zap"/></svg></div>Instant setup</div>
+    <div class="feat-chip"><div class="feat-chip-icon"><svg class="i"><use href="#i-users"/></svg></div>Trust scores</div>
   </div>
-  {% endif %}
 </section>
 
 <section class="section" id="features" style="padding-top:10px">

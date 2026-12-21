@@ -21,6 +21,7 @@ import threading
 import json
 
 import ui_v2
+import ticket_reviews   # ticket ratings, posted in #staff-feedback and #product-feedback (2026-12-20)
 from ui_v2 import Card
 import captcha_gate   # picture captcha on the Verify button (2026-12-11)
 
@@ -71,11 +72,18 @@ CONFIG = {
     # The customer bot's own web address on this machine: it makes the one-time invites to the customer Discord
     # (this bot isn't in that server). Added 2026-12-11.
     "customer_bot_url":     env("VOID_CUSTOMER_BOT_URL", "http://127.0.0.1:8081"),
+    # The media bot's web address: same /invite endpoint pattern, but for the media Discord.
+    "media_bot_url":        env("VOID_MEDIA_BOT_URL", ""),
+    # Permanent invite link to the media Discord — posted directly (no bot API call needed).
+    "media_invite_url":     env("VOID_MEDIA_INVITE_URL", "https://discord.gg/RQ7NF2nVrw"),
     "key_prefix":           env("VOID_KEY_PREFIX", "VD"),
     # voidbp.com (added 2026-12-11): website orders open tickets through this bot, and website invoice IDs
     # pass the invoice check. VOIDBP_API_KEY is the website's "Ticket bot key"; empty turns both off.
     "site_url":             env("VOIDBP_URL", "https://voidbp.com"),
     "site_api_key":         env("VOIDBP_API_KEY", ""),
+    # Only for asking voidbp.com which Discord account placed the order behind a Stripe ID (2026-12-19).
+    # Same value as BOT_API_KEY in the website's config.js.
+    "site_lookup_key":      env("VOIDBP_LOOKUP_KEY", ""),
 }
 
 BRAND_COLOR = 0x9B59B6  # Void brand purple
@@ -226,6 +234,46 @@ def init_db(path: str) -> sqlite3.Connection:
             confirmed_by TEXT NOT NULL,
             notes        TEXT
         );
+        CREATE TABLE IF NOT EXISTS group_members (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            invoice_id       TEXT UNIQUE NOT NULL,
+            owner_invoice_id TEXT NOT NULL,
+            owner_discord_id TEXT NOT NULL,
+            discord_id       TEXT NOT NULL,
+            added_by         TEXT NOT NULL,
+            added_at         TEXT NOT NULL,
+            removed_at       TEXT
+        );
+        CREATE TABLE IF NOT EXISTS giveaways (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            channel_id    TEXT NOT NULL,
+            message_id    TEXT NOT NULL,
+            guild_id      TEXT NOT NULL,
+            prize         TEXT NOT NULL,
+            winners_count INTEGER NOT NULL DEFAULT 1,
+            host_id       TEXT NOT NULL,
+            ends_at       TEXT NOT NULL,
+            ended         INTEGER NOT NULL DEFAULT 0,
+            winner_ids    TEXT,
+            min_invites   INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS invite_tracker (
+            code        TEXT PRIMARY KEY,
+            inviter_id  TEXT NOT NULL,
+            uses        INTEGER NOT NULL DEFAULT 0,
+            created_at  TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS invite_joins (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            joined_at   TEXT NOT NULL,
+            member_id   TEXT NOT NULL,
+            invite_code TEXT NOT NULL,
+            inviter_id  TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS bot_settings (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS events (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
             discord_id  TEXT,
@@ -251,6 +299,8 @@ def init_db(path: str) -> sqlite3.Connection:
     conn.commit()
     # Migrations - safe ALTER TABLE (ignored if column already exists)
     for migration in [
+        "ALTER TABLE group_members ADD COLUMN notified_at TEXT",      # 2026-12-16: members added on the key website
+        "ALTER TABLE group_members ADD COLUMN notify_result TEXT",
         "ALTER TABLE key_pool ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'",
         "ALTER TABLE users ADD COLUMN fac_reset_auth INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE users ADD COLUMN fac_auth_key TEXT",
@@ -297,6 +347,11 @@ def init_db(path: str) -> sqlite3.Connection:
         conn.commit()
     except Exception as _mig_err:
         log.warning("void_tickets migration partial: %s", _mig_err)
+    try:
+        conn.execute("ALTER TABLE giveaways ADD COLUMN min_invites INTEGER NOT NULL DEFAULT 0")
+        conn.commit()
+    except Exception:
+        pass  # column already exists
     log.info("Database ready: %s", path)
     return conn
 
@@ -378,7 +433,15 @@ DURATION_MAP = {
 
 FLAGS_CV2 = 1 << 15
 
-def _v2_banner() -> list:
+import panel_banners  # noqa: E402  (per-panel header banners, 2026-12-12)
+panel_banners.setup(os.path.dirname(os.path.abspath(CONFIG["db_path"])))
+
+
+def _v2_banner(key: str = "") -> list:
+    """The panel's own header banner (a picture named after it in the banner folder), else VOID_LOGO_URL, else nothing."""
+    banner = panel_banners.gallery(key)
+    if banner:
+        return banner
     url = CONFIG.get("logo_url", "")
     if not url:
         return []
@@ -392,8 +455,10 @@ def _v2_container(body: list, accent: int = 0x2b2d31) -> dict:
     }
 
 def _v2_section(text: str, btn_label: str, btn_custom_id: str,
-                btn_emoji_name: str = "", btn_style: int = 2) -> dict:
+                btn_emoji_name: str = "", btn_style: int = 2, disabled: bool = False) -> dict:
     btn: dict = {"type": 2, "style": btn_style, "label": btn_label, "custom_id": btn_custom_id}
+    if disabled:
+        btn["disabled"] = True
     em = ui_v2.emoji_obj(btn_emoji_name)
     if em:
         btn["emoji"] = em
@@ -406,6 +471,11 @@ def _v2_section(text: str, btn_label: str, btn_custom_id: str,
 # ─── REST HELPER ──────────────────────────────────────────────────────────────
 
 async def _post_channel_v2(channel: discord.TextChannel, payload: dict) -> int | None:
+    files = panel_banners.files_in(payload)
+    if files:   # a header banner goes up with the message
+        data = await panel_banners.send("POST", f"https://discord.com/api/v10/channels/{channel.id}/messages",
+                                        CONFIG["token"], payload, files)
+        return int(data["id"]) if data else None
     async with aiohttp.ClientSession() as session:
         url = f"https://discord.com/api/v10/channels/{channel.id}/messages"
         headers = {"Authorization": f"Bot {CONFIG['token']}", "Content-Type": "application/json"}
@@ -417,10 +487,16 @@ async def _post_channel_v2(channel: discord.TextChannel, payload: dict) -> int |
             return int(data["id"])
 
 async def _edit_message_v2(channel_id: int, message_id: int, payload: dict) -> bool:
+    files = panel_banners.files_in(payload)
+    if files:   # the banner files are sent again and replace the old ones
+        body = {"flags": payload["flags"], "components": payload["components"]}
+        url = f"https://discord.com/api/v10/channels/{channel_id}/messages/{message_id}"
+        return await panel_banners.send("PATCH", url, CONFIG["token"], body, files) is not None
     async with aiohttp.ClientSession() as session:
         url = f"https://discord.com/api/v10/channels/{channel_id}/messages/{message_id}"
         headers = {"Authorization": f"Bot {CONFIG['token']}", "Content-Type": "application/json"}
-        body = {"flags": payload["flags"], "components": payload["components"]}
+        # "attachments": [] drops a banner the message had, if its picture has since been removed
+        body = {"flags": payload["flags"], "components": payload["components"], "attachments": []}
         async with session.patch(url, json=body, headers=headers) as resp:
             if resp.status not in (200, 201):
                 log.error("Panel edit failed %s %s: %s", channel_id, message_id, await resp.text())
@@ -488,65 +564,173 @@ TICKET_CATEGORIES = {
 
 # ─── CONFIG: PRODUCTS ─────────────────────────────────────────────────────────
 
+# Each product: what it is, its selling points (icon, text) and its prices. Both are open to buy since 2026-12-13
+# (the private build was invite only before; "invite_only": True brings the request-access wording back).
+# True: the panels show "?" in place of every price (2026-12-13). The real prices stay below; False shows them again.
+HIDE_PRICES = False   # prices shown again 2026-12-20 (all in AUD)
+
 PRODUCTS = {
     "public": {
         "label":       "Public Bypass",
         "tag":         "STANDARD TIER",
-        "desc":        (
-            "Our public build delivers strong, reliable performance for everyday use. "
-            "Active and consistent users may later qualify for access to our private build."
-        ),
+        "desc":        "Our public build delivers strong, reliable performance for everyday use.",
         "invite_only": False,
         "image_url":   env("VOID_PUBLIC_IMAGE_URL", ""),
         "features": [
-            "Windows 10 / 11 compatible",
-            "Fully streamproof - NVIDIA, AMD, Discord, OBS, AnyDesk",
-            "Taskbar and Alt Tab proof",
-            "Bypasses all scanners and checking tools",
-            "User friendly GUI",
-            "Force crack, force freeze, and more exclusive features",
-            "Anti AnyDesk / RustDesk / TeamViewer",
-            "Destruction in under a second",
+            ("shield",   "Bypasses all scanners and checking tools"),
+            ("eye",      "Fully streamproof - NVIDIA, AMD, Discord, OBS, AnyDesk"),
+            ("lock",     "Taskbar and Alt Tab proof"),
+            ("ban",      "Anti AnyDesk / RustDesk / TeamViewer"),
+            ("bolt",     "Destruction in under a second"),
+            ("sparkles", "Force crack, force freeze, and more exclusive features"),
+            ("chip",     "Windows 10 / 11 compatible"),
+            ("star",     "User friendly GUI"),
         ],
         "pricing": [
-            ("1 Month",  "$45"),
-            ("3 Months", "$110"),
-            ("Lifetime", "$250"),
+            ("1 Month",  "$47.00 AUD"),     # prices 2026-12-20, all AUD
+            ("3 Months", "$115.00 AUD"),
+            ("Lifetime", "$185.00 AUD"),
         ],
         "accent":    BRAND_COLOR,
         "emoji_key": "shield",
     },
     "private": {
         "label":       "Private Bypass",
-        "tag":         "INVITE ONLY",
+        "tag":         "PREMIUM TIER",
         "desc":        (
-            "Our private build is reserved for trusted, vetted users. "
-            "Access is granted exclusively through existing private members or staff - "
-            "a more advanced, refined experience with a strictly limited user base."
+            "Our private build is the most advanced, refined version of Void: exclusive features that are not "
+            "in the public build, and a strictly limited user base. Now open to buy."
         ),
-        "invite_only": True,
+        "invite_only": False,
         "image_url":   env("VOID_PRIVATE_IMAGE_URL", ""),
         "features": [
-            "Windows 10 / 11 compatible",
-            "Fully streamproof - NVIDIA, AMD, Discord, OBS, AnyDesk",
-            "Taskbar and Alt Tab proof",
-            "Bypasses all scanners and checking tools",
-            "User friendly GUI",
-            "Advanced exclusive features not in public build",
-            "Force crack, force freeze, and more",
-            "Anti AnyDesk / RustDesk / TeamViewer",
-            "Destruction in under a second",
+            ("crown",    "Advanced exclusive features not in the public build"),
+            ("shield",   "Bypasses all scanners and checking tools"),
+            ("eye",      "Fully streamproof - NVIDIA, AMD, Discord, OBS, AnyDesk"),
+            ("lock",     "Taskbar and Alt Tab proof"),
+            ("ban",      "Anti AnyDesk / RustDesk / TeamViewer"),
+            ("bolt",     "Destruction in under a second"),
+            ("sparkles", "Force crack, force freeze, and more"),
+            ("chip",     "Windows 10 / 11 compatible"),
+            ("star",     "User friendly GUI"),
         ],
         "pricing": [
-            ("1 Month",  "$70"),
-            ("3 Months", "$195"),
-            ("6 Months", "$270"),
-            ("Lifetime", "$325"),
+            ("1 Month",  "$74.00 AUD"),     # prices 2026-12-20, all AUD (6 Months is back)
+            ("3 Months", "$160.00 AUD"),
+            ("6 Months", "$199.00 AUD"),
+            ("Lifetime", "$240.00 AUD"),
         ],
         "accent":    BRAND_COLOR,
         "emoji_key": "lock",
     },
+    # Out of development 2026-12-20 ("in_development": True brings the "still building it" panel back).
+    "group": {
+        "label":          "Group Bypass",
+        "tag":            "GROUP TIER",
+        "desc":           "One build for your whole group, with 5 slots included. Add extra slots whenever you need them.",
+        "invite_only":    False,
+        "in_development": False,
+        "image_url":      "",
+        "features": [
+            ("users",    "5 slots included, add more whenever you need them"),
+            ("shield",   "Bypasses all scanners and checking tools"),
+            ("eye",      "Fully streamproof - NVIDIA, AMD, Discord, OBS, AnyDesk"),
+            ("lock",     "Taskbar and Alt Tab proof"),
+            ("ban",      "Anti AnyDesk / RustDesk / TeamViewer"),
+            ("bolt",     "Destruction in under a second"),
+            ("sparkles", "Force crack, force freeze, and more exclusive features"),
+            ("chip",     "Windows 10 / 11 compatible"),
+        ],
+        "pricing": [
+            ("Lifetime (5 slots)", "$240.00 AUD"),
+            ("Extra slot",         "$70.00 AUD each"),
+        ],
+        "accent":         BRAND_COLOR,
+        "emoji_key":      "users",
+    },
 }
+
+# The menu, tab by tab (2026-12-13). The product panel lists only the tabs marked "main", one line each ("short");
+# the others are named in one small line under them. "sections" is every option: not shown anywhere since the
+# All Features button was taken off the panels (2026-12-13), kept as the record of the full menu.
+PRODUCT_MENU = [
+    {"icon": "crosshair", "name": "Aimbot", "main": True, "short": "flick, prediction, 6 hitboxes, 6 smoothing styles",
+     "sections": [("Aimbot", [
+         "Enable, Flick, Flick Bind, Prediction",
+         "FOV, FOV Fill, Visibility Filter, Skip NPCs, Ignore Dead",
+         "Hitbox: Head, Neck, Chest, Pelvis, Arms, Legs",
+         "Style: Linear, Ease In, Ease In Out, Ease Out, Rage, Human",
+         "FOV, Smooth, Max Distance"])]},
+    {"icon": "eye", "name": "Silent Aim", "main": True, "short": "magic bullet, dynamic FOV, miss chance",
+     "sections": [("Silent", [
+         "Enable, AntiCheat, FOV, FOV Fill, Dynamic FOV, Prediction, Magic Bullet",
+         "Only Visible, Snaplines, Bypass Passive, Ignore NPCs, Ignore Death, Exclude God, Force Driver",
+         "Hitbox: Head, Neck, Chest, Pelvis, Arms, Legs",
+         "Keybind, FOV, Miss Chance, Max Distance"])]},
+    {"icon": "target", "name": "Triggerbot & Hitboxes", "short": "legit, semi legit and rage presets",
+     "sections": [
+         ("Triggerbot", [
+             "Enable",
+             "Preset: No FOV, Crosshair",
+             "Only Visible, Ignore NPCs, Ignore Dead, Max Distance"]),
+         ("Hitboxes", [
+             "Enable, Show Hitbox, Target Players, Target NPCs, Only Visible, Ignore Dead",
+             "Preset: Legit, Semi Legit, Rage",
+             "Size, Max Distance, Color"])]},
+    {"icon": "view", "name": "ESP", "main": True, "short": "boxes, skeletons, names, health and armor bars, vehicles",
+     "sections": [
+         ("Players", [
+             "ESP, Visibility Color, Visible Color, Occluded Color",
+             "Box, Filled Box, Skeleton, Head Circle, Snap Lines",
+             "Names, Show IDs, Name Size, Weapon, Distance",
+             "Health Bar, Armor Bar, Matrix Rain, Rain Speed",
+             "Friends Marker, Show Local, Ignore Dead, Ignore NPCs, Max Distance"]),
+         ("Vehicles", [
+             "Vehicle ESP, Name, Distance, Snap Lines, Lock State, Max Distance"])]},
+    {"icon": "user", "name": "Player", "main": True, "short": "god modes, invisible, fast run, infinite stamina",
+     "sections": [("Local", [
+         "GodMode, Semi God, Semi God HP, Santa God, Santa Shots, Bubble God, Passive",
+         "Health, Health Amount, Armor, Armor Amount",
+         "Invisible, No Collision, Beast Mode, Fast Run, Anti Headshot, Anti Head Popper",
+         "Shrink, No RagDoll, Steal Car, Infinite CombatRoll, Infinite Stamina, Force Weapon Wheel, Run Speed"])]},
+    {"icon": "car", "name": "Vehicle", "short": "god mode, speed, rocket boost, super handling",
+     "sections": [("Vehicle", [
+         "GodMode, Seat Belt, Speed, Speed Amount, Fix Vehicle",
+         "Rocket Boost, Jump, Parachute, Gravity, Gravity Value, Super Handling, Fuel To Zero"])]},
+    {"icon": "bolt", "name": "Weapon", "main": True, "short": "no recoil, no spread, infinite ammo, damage boost",
+     "sections": [("Weapon", [
+         "Enabled, No Recoil, Recoil Value, No Spread, Spread Value",
+         "No Reload, Infinite Ammo, Range Modify, Range Value, Damage Boost, Damage Amount"])]},
+    {"icon": "pin", "name": "Teleport", "short": "waypoint and 10 map locations",
+     "sections": [("Teleport", [
+         "Bypass Teleport, Waypoint",
+         "Pillbox, Mission Row, Legion Square, LSIA, Maze Bank, Grove Street, Sandy Shores, Paleto Bay, "
+         "Del Perro Pier, Casino"])]},
+    {"icon": "move", "name": "Movement", "main": True, "short": "strafe macro, force crack peek, ghost peek, noclip",
+     "sections": [("Movement", [
+         "Strafe Macro",
+         "Pattern: WASD, WDSA, AWDS, DASD, ADAD, DADA, WADA, ASDA",
+         "Strafe Delay, Force Crack Peek, Crack Distance",
+         "Ghost Peek, Ghost Save, Ghost Return",
+         "NoClip, NoClip Speed, Freecam, Freecam Speed, Freecam TP"])]},
+    {"icon": "users", "name": "Player & Vehicle Lists", "short": "teleport, copy outfit, lock / unlock",
+     "sections": [
+         ("Players", [
+             "Name, Id, DC ID, Distance, Weapon, Friend",
+             "Add Friend, Teleport, Copy Outfit, Copy DC ID"]),
+         ("Vehicles", [
+             "Name, Distance, Driver, Doors Locked",
+             "Lock / Unlock, Teleport, Fix Vehicle"])]},
+    {"icon": "gear", "name": "Configs & Settings", "short": "public configs, stream proof, second monitor",
+     "sections": [
+         ("Config", [
+             "Search",
+             "All, Public, Mine, Favorites",
+             "Private, Public, Load, Fav, Del"]),
+         ("Settings", [
+             "Optimization, Spectators, Keybind List, VSync, Exclusive Overlay, Second Monitor, Stream Proof",
+             "Watermark, Fake FPS, Fake FPS Value, Menu Key, Unload"])]},
+]
 
 # ─── PANEL PAYLOADS ───────────────────────────────────────────────────────────
 
@@ -554,9 +738,10 @@ def _ticket_panel_payload() -> dict:
     pfx = ui_v2.icon("ticket")
 
     body: list = []
-    body.extend(_v2_banner())
+    banner = _v2_banner("tickets")
+    body.extend(banner)
     body.append({"type": 10, "content": (
-        f"# {pfx}Support\n"
+        ("" if panel_banners.has("tickets") else f"# {pfx}Support\n") +   # the banner already says Support
         "Pick a category below and we'll open a **private channel** just for you and the team.\n\n"
         "-# Only you and our staff can see your ticket channel."
     )})
@@ -578,77 +763,110 @@ def _ticket_panel_payload() -> dict:
     return _v2_container(body, accent=BRAND_COLOR)
 
 
-def _product_panel_payload(product_id: str) -> dict:
-    p        = PRODUCTS[product_id]
-    brand    = CONFIG.get("brand_name", "Void")
-    bullet   = ui_v2.icon("dot") or "- "
-    warn_pfx = ui_v2.icon("warn")
-    lock_pfx = ui_v2.icon("lock")
-    key_pfx  = ui_v2.icon("key")
-    prod_pfx = ui_v2.icon(p["emoji_key"])
+def _panel_channel(key: str) -> str:
+    """Mention of the channel a panel is posted in ("" when it isn't posted)."""
+    row = DB.execute("SELECT channel_id FROM void_panels WHERE key = ?", (key,)).fetchone() if DB is not None else None
+    return f"<#{row['channel_id']}>" if row else ""
 
-    # Header: emoji inline with ## heading, brand tag as subtext
-    header_txt = f"## {prod_pfx}{p['label']}\n{brand.upper()} - {p['tag']}"
+
+def _price_icon(label: str) -> str:
+    low = label.lower()
+    return ui_v2.icon("crown" if "life" in low else "plus" if "slot" in low else "calendar")
+
+
+def _product_panel_payload(product_id: str) -> dict:
+    """Product panel (redesigned 2026-12-13): tier and pitch, protection, what's inside, pricing, then the buttons."""
+    p      = PRODUCTS[product_id]
+    brand  = CONFIG.get("brand_name") or "Void"   # VOID_BRAND_NAME is blank in void.env
+    i      = ui_v2.icon
+    bullet = i("dot") or "- "
 
     body: list = []
-    body.extend(_v2_banner())
+    body.extend(_v2_banner(f"product_{product_id}"))
+    has_banner = panel_banners.has(f"product_{product_id}")
 
-    # Header block - with thumbnail if image URL is set
+    # Tier and pitch. The product's name goes on top only when no banner already says it.
+    about = f"{i(p['emoji_key'])}**{brand.upper()}  \u2022  {p['tag']}**\n{p['desc']}"
+    if not has_banner:
+        about = f"## {i(p['emoji_key'])}{p['label']}\n" + about
     img = p.get("image_url", "")
-    if img:
-        body.append({
-            "type": 9,
-            "components": [{"type": 10, "content": header_txt}],
-            "accessory": {
-                "type": 11,
-                "media": {"url": img},
-                "description": p["label"],
-            },
-        })
+    if img and not has_banner:
+        body.append({"type": 9, "components": [{"type": 10, "content": about}],
+                     "accessory": {"type": 11, "media": {"url": img}, "description": p["label"]}})
     else:
-        body.append({"type": 10, "content": header_txt})
+        body.append({"type": 10, "content": about})
 
-    # About section
-    body.append({"type": 14})
-    body.append({"type": 10, "content": f"{prod_pfx}**ABOUT**\n{bullet}{p['desc']}"})
+    if p.get("in_development"):
+        # Not out yet: say so, and point at the builds that can be bought now
+        body.append({"type": 14})
+        body.append({"type": 10, "content": (
+            f"### {i('gear')}In development\n"
+            f"{i('clock') or bullet}We're still building this one, so it can't be bought yet.\n"
+            f"{i('megaphone') or bullet}Features and pricing will be announced when it's ready.\n"
+            f"{i('bell') or bullet}Keep an eye on this channel for the release."
+        )})
+        ready = [_panel_channel(f"product_{pid}") for pid, other in PRODUCTS.items() if not other.get("in_development")]
+        ready = [ch for ch in ready if ch]
+        if ready:
+            body.append({"type": 14})
+            body.append({"type": 10, "content": f"-# {i('key')}Available now: " + "  ".join(ready)})
+        return _v2_container(body, accent=p["accent"])
 
-    # Invite only warning block
     if p["invite_only"]:
         body.append({"type": 14})
         body.append({"type": 10, "content": (
-            f"{lock_pfx}**INVITE ONLY**\n"
+            f"### {i('lock')}Invite only\n"
             f"{bullet}Access granted through existing private members or staff only.\n"
             f"{bullet}Not available for direct purchase."
         )})
 
-    # Features
+    # Selling points, each with its own icon
     body.append({"type": 14})
-    features_txt = "\n".join(f"{bullet}{f}" for f in p["features"])
-    body.append({"type": 10, "content": f"{prod_pfx}**FEATURES**\n{features_txt}"})
+    points = "\n".join(f"{i(key) or bullet}{text}" for key, text in p["features"])
+    body.append({"type": 10, "content": f"### {i('shield')}Highlights\n{points}"})
+
+    # The main tabs of the menu, one line each; the rest are named in small print
+    body.append({"type": 14})
+    menu = "\n".join(f"{i(g['icon']) or bullet}**{g['name']}** - {g['short']}" for g in PRODUCT_MENU if g.get("main"))
+    rest = ", ".join(g["name"] for g in PRODUCT_MENU if not g.get("main"))
+    more = f"\n-# Plus {rest} and more." if rest else ""
+    body.append({"type": 10, "content": f"### {i('package')}Main features\n{menu}{more}"})
 
     # Pricing
     body.append({"type": 14})
-    pricing_lines = [f"{bullet}**{label}** - {price}" for label, price in p["pricing"]]
-    body.append({"type": 10, "content": f"{key_pfx}**PRICING**\n" + "\n".join(pricing_lines)})
+    prices = "\n".join(f"{_price_icon(label) or bullet}**{label}** - `{'?' if HIDE_PRICES else price}`"
+                       for label, price in p["pricing"])
+    body.append({"type": 10, "content": f"### {i('key')}Pricing\n{prices}\n-# All prices are in AUD (Australian dollars)."})
 
-    # CTA button section
+    # Buy: one button, beside the text. Grey like every other panel button.
     body.append({"type": 14})
     if p["invite_only"]:
         body.append(_v2_section(
-            f"{warn_pfx}**REQUEST ACCESS**\n{bullet}Contact staff or an existing private member to get an invite.",
-            "Open Ticket",
-            "void_ticket_open_purchase",
-            btn_emoji_name="key",
-            btn_style=2,
-        ))
+            f"### {i('warn')}Request access\nContact staff or an existing private member to get an invite.",
+            "Open Ticket", "void_ticket_open_purchase", btn_emoji_name="ticket", btn_style=2))
+    elif not _PAYMENTS_OPEN.get(product_id, True):
+        # Closed on the website (admin page, Payments open unticked): the button is greyed out until they reopen
+        body.append(_v2_section(
+            f"### {i('lock')}Payments closed\nPayments for this build are closed right now. "
+            "Keep an eye on this channel for when they reopen.",
+            "Payments Closed", "void_ticket_open_purchase", btn_emoji_name="lock", btn_style=2, disabled=True))
     else:
         body.append(_v2_section(
-            f"{key_pfx}**SECURE YOUR ACCESS**\n{bullet}Start your order by opening a support ticket.",
-            "Buy Now",
-            "void_ticket_open_purchase",
-            btn_emoji_name="key",
-            btn_style=2,
-        ))
+            f"### {i('card')}Ready to buy?\nPress **Buy Now** to open a purchase ticket and the team will get you set up.",
+            "Buy Now", "void_ticket_open_purchase", btn_emoji_name="key", btn_style=2))
+
+    # Where to pay, the terms and the other build: plain channel links in small print instead of more buttons
+    links = []
+    if _panel_channel("payment"):
+        links.append(f"Ways to pay: {_panel_channel('payment')}")
+    if _panel_channel("tos"):
+        links.append(f"Terms: {_panel_channel('tos')}")
+    others = [_panel_channel(f"product_{other_id}") for other_id in PRODUCTS if other_id != product_id]
+    others = [ch for ch in others if ch]
+    if others:
+        links.append("Also see: " + "  ".join(others))
+    if links:
+        body.append({"type": 10, "content": "-# " + "  \u2022  ".join(links)})
     return _v2_container(body, accent=p["accent"])
 
 
@@ -661,10 +879,11 @@ def _payment_panel_payload() -> dict:
     arrow  = ui_v2.icon("arrow") or "-> "
 
     body: list = []
-    body.extend(_v2_banner())
+    body.extend(_v2_banner("payment"))
     body.append({"type": 10, "content": (
-        f"# {pfx}Payment Methods\n"
-        "-# All prices are in USD. Payments are processed manually by staff."
+        ("" if panel_banners.has("payment") else f"# {pfx}Payment Methods\n") +
+        "-# All prices are in AUD (Australian dollars). Payments are processed manually by staff, "
+        "or buy instantly on voidbp.com."
     )})
     body.append({"type": 14})
     body.append({"type": 10, "content": (
@@ -686,6 +905,23 @@ def _payment_panel_payload() -> dict:
     return _v2_container(body, accent=BRAND_COLOR)
 
 
+def _website_panel_payload() -> dict:
+    """voidbp.com panel for the #website channel (2026-12-20): the banner, one line and the link."""
+    site = (CONFIG.get("site_url") or "https://voidbp.com").rstrip("/")
+    body: list = []
+    body.extend(_v2_banner("website"))
+    body.append({"type": 10, "content": (
+        ("" if panel_banners.has("website") else f"# {ui_v2.icon('globe')}voidbp.com\n") +
+        "Buy instantly on **voidbp.com**. Sign in with Discord, pay with Stripe, done."
+    )})
+    btn = {"type": 2, "style": 5, "label": "Visit voidbp.com", "url": site}
+    em = ui_v2.emoji_obj("globe")
+    if em:
+        btn["emoji"] = em
+    body.append({"type": 1, "components": [btn]})
+    return _v2_container(body, accent=BRAND_COLOR)
+
+
 def _verify_panel_payload() -> dict:
     # Laid out like the customer and staff bots' verify panels; the button starts a picture captcha (2026-12-11)
     lock_pfx   = ui_v2.icon("lock")
@@ -694,10 +930,12 @@ def _verify_panel_payload() -> dict:
     bullet     = ui_v2.icon("dot") or "- "
 
     body: list = []
-    body.extend(_v2_banner())
+    body.extend(_v2_banner("verify"))
     body.append({"type": 10, "content": (
-        f"# {lock_pfx}Verification\n"
-        "Verify to unlock the rest of the server.\n\n"
+        # the banner already says "Verification" and "Verify to unlock the rest of the server"
+        ("" if panel_banners.has("verify") else
+         f"# {lock_pfx}Verification\n"
+         "Verify to unlock the rest of the server.\n\n") +
         "-# A quick picture check to make sure you're not a bot."
     )})
     body.append({"type": 14})
@@ -717,6 +955,227 @@ def _verify_panel_payload() -> dict:
         btn_style=2,
     ))
     return _v2_container(body, accent=BRAND_COLOR)
+
+
+# ─── STORE AND TOS PANELS (/store, /tos: added 2026-12-12) ────────────────────
+# Laid out like the "Store Is Now Live" and Terms of Service posts from the old server. The store card's two
+# banners are uploaded with /store once; the bot keeps them in data/banners/ and sends them along with the card
+# each time (so they never expire). VOID_STORE_BANNER_URL / VOID_OFFER_BANNER_URL are used when no file is saved.
+
+BANNER_DIR = panel_banners.folder()   # the same folder the panel header banners are in
+BANNER_SLOTS = {"store": "VOID_STORE_BANNER_URL", "offer": "VOID_OFFER_BANNER_URL"}
+BANNER_EXTS = (".gif", ".png", ".jpg", ".jpeg", ".webp")
+STORE_DISCOUNT = "15%"
+
+
+def _banner_file(slot: str) -> Optional[str]:
+    for ext in BANNER_EXTS:
+        path = os.path.join(BANNER_DIR, slot + ext)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+async def _save_banner(slot: str, att: discord.Attachment) -> Optional[str]:
+    """Keep an uploaded banner as data/banners/<slot>.<ext>. Returns why it can't be used, or None."""
+    ext = os.path.splitext(att.filename or "")[1].lower()
+    if ext not in BANNER_EXTS or not (att.content_type or "image/").startswith("image/"):
+        return f"`{att.filename}` isn't a picture (use a GIF, PNG, JPG or WEBP)."
+    if att.size > 10 * 1024 * 1024:
+        return f"`{att.filename}` is over 10 MB."
+    data = await att.read()
+    os.makedirs(BANNER_DIR, exist_ok=True)
+    for old in BANNER_EXTS:
+        path = os.path.join(BANNER_DIR, slot + old)
+        if os.path.isfile(path):
+            os.remove(path)
+    with open(os.path.join(BANNER_DIR, slot + ext), "wb") as fh:
+        fh.write(data)
+    log.info("[store] saved banner %s%s (%d bytes)", slot, ext, len(data))
+    return None
+
+
+def _store_banners() -> tuple:
+    """({slot: media url}, [(upload name, path)]): saved files go up with the message, else the env URL."""
+    media, files = {}, []
+    for slot, env_key in BANNER_SLOTS.items():
+        path = _banner_file(slot)
+        if path:
+            name = f"{slot}{os.path.splitext(path)[1]}"
+            media[slot] = f"attachment://{name}"
+            files.append((name, path))
+        elif env(env_key, ""):
+            media[slot] = env(env_key, "")
+    return media, files
+
+
+def _ticket_channel_id() -> int:
+    """Where the ticket panel is posted (for the store card's links), or 0."""
+    row = DB.execute("SELECT channel_id FROM void_panels WHERE key = 'tickets'").fetchone()
+    return int(row["channel_id"]) if row else 0
+
+
+def _link_button(label: str, url: str, emoji_key: str = "") -> dict:
+    btn = {"type": 2, "style": 5, "label": label, "url": url}
+    em = ui_v2.emoji_obj(emoji_key)
+    if em:
+        btn["emoji"] = em
+    return btn
+
+
+def _store_panel_payload(media: Optional[dict] = None, ping_role_id: int = 0) -> dict:
+    media = media if media is not None else _store_banners()[0]
+    i = ui_v2.icon
+    site = CONFIG.get("site_url") or "https://voidbp.com"
+    brand = CONFIG.get("brand_name") or "Void"   # VOID_BRAND_NAME is blank in void.env
+    tickets_id = _ticket_channel_id()
+    tickets = f"<#{tickets_id}>" if tickets_id else "our ticket channel"
+    tickets_url = (f"https://discord.com/channels/{CONFIG['guild_id']}/{tickets_id}" if tickets_id and CONFIG.get("guild_id")
+                   else site)
+
+    body: list = []
+    if media.get("store"):
+        body.append({"type": 12, "items": [{"media": {"url": media["store"]}}]})
+    body.append({"type": 10, "content": (
+        f"-# {brand.upper()} • STORE\n"
+        f"## {i('sparkles')}The {brand} Store Is Now Live\n"
+        f"You can now buy **{brand} Bypass** straight from our website: {site.rstrip('/')}/"
+    )})
+    body.append({"type": 14})
+    body.append({"type": 10, "content": (
+        "### How it works\n"
+        f"{i('globe')}**1.** Go to **{site.split('://')[-1].rstrip('/')}** and make an account, or sign in with Discord\n"
+        f"{i('card')}**2.** Pick your plan and check out\n"
+        f"{i('key')}**3.** Your license key shows up in your dashboard as soon as you pay\n\n"
+        f"{i('shield')}Secure checkout, and you pay in your own currency."
+    )})
+    body.append({"type": 1, "components": [_link_button("Shop now", site, "globe")]})
+    body.append({"type": 14, "spacing": 2})
+
+    if media.get("offer"):
+        body.append({"type": 12, "items": [{"media": {"url": media["offer"]}}]})
+    body.append({"type": 10, "content": (
+        f"## {i('refresh')}Already using another bypass?\n"
+        f"Switch to {brand} and get **{STORE_DISCOUNT} off your first purchase.**\n\n"
+        "> **How to claim it:**\n"
+        f"> Open a **Purchase** ticket in {tickets} and send proof that you own another bypass, like a screenshot "
+        f"of your license, key or receipt. Once staff have checked it, they'll give you your {STORE_DISCOUNT} off.\n\n"
+        f"{i('warn')}**You must open a ticket BEFORE you buy.** If you buy a plan first, you won't get the discount, "
+        "even if you use another bypass. We can't add it after you've paid.\n"
+        f"-# Only valid on your first {brand} purchase."
+    )})
+    body.append({"type": 1, "components": [_link_button(f"Claim {STORE_DISCOUNT} off", tickets_url, "tag")]})
+    body.append({"type": 14, "spacing": 2})
+    body.append({
+        "type": 9,
+        "components": [{"type": 10, "content": f"{i('alert')}Got questions? Open a **Support** ticket and we'll help you out."}],
+        "accessory": _link_button("Support", tickets_url, "ticket"),
+    })
+
+    payload = _v2_container(body, accent=BRAND_COLOR)
+    if ping_role_id:
+        # The ping goes above the card, like the old post
+        payload["components"].insert(0, {"type": 10, "content": f"<@&{ping_role_id}>"})
+        payload["allowed_mentions"] = {"parse": [], "roles": [str(ping_role_id)]}
+    return payload
+
+
+def _tos_panel_payload() -> dict:
+    i = ui_v2.icon
+    brand = CONFIG.get("brand_name") or "Void"   # VOID_BRAND_NAME is blank in void.env
+    tickets_id = _ticket_channel_id()
+    tickets = f"<#{tickets_id}>" if tickets_id else "#create-a-ticket"
+    sections = [
+        ("" if panel_banners.has("tos") else f"### {i('rules')}Terms of Service\n") +   # the banner has the title
+        f"Please read and follow every section below before purchasing or using {brand} products.",
+
+        f"{i('ban')}**No Refunds**\n"
+        "All sales are final. We do not provide refunds, exchanges, or credits for any reason, including (but not "
+        "limited to) dissatisfaction, user error, or misuse. By purchasing and using the software, you confirm "
+        "that you understand and agree to this policy.",
+
+        f"{i('shield')}**Restricted Conduct**\n"
+        f"{i('bug')}**Reverse Engineering:** You must not analyse, decompile, disassemble, or attempt to derive "
+        "the source code or underlying structure of the software.",
+
+        f"{i('lock')}**Disclosure of Internal Systems:**\n"
+        "You may not share, expose, or distribute any internal processes, detection methods, or operational "
+        "mechanics of the software. This includes, but is not limited to, screen sharing, recording, or "
+        "demonstrating the loader or software to others.",
+
+        f"{i('user')}**User Responsibility**\n"
+        "You are solely accountable for your use of the software. Any misuse or violation of these terms is your "
+        "responsibility, and you forfeit any right to challenge enforcement actions or request refunds.",
+
+        f"{i('list')}**General Rules**\n"
+        "- No spam pinging staff.\n"
+        f"- Do not DM staff about anything {brand} related - use tickets only ({tickets}).\n"
+        "- No self-promotion at all. If you want to become a partner, open a ticket.",
+
+        f"{i('refresh')}**Changes to Terms**\n"
+        "We may update or revise these terms at any time without notice. Continuing to use the software after an "
+        "update means you accept the updated terms.",
+
+        f"{i('alert')}**Discord TOS**\n"
+        "Follow all of [Discord's Terms of Service](https://discord.com/terms).",
+
+        f"{i('ban')}**Disrespect to Other Providers**\n"
+        "Disrespect, insults, or attacks toward other cheat or bypass providers are strictly prohibited. Any "
+        "violation results in immediate key termination.",
+
+        "**ZERO TOLERANCE. NO EXCUSES. NO EXCEPTIONS.**",
+
+        f"{i('warn')}**Breaking these rules leads to:**\n"
+        "- Permanent blacklisting from our services **without a refund**.\n"
+        "- Further action against the user(s) who vouched for or invited you.",
+
+        f"-# By purchasing or using {brand} products you agree to these terms.",
+    ]
+    body: list = []
+    body.extend(panel_banners.gallery("tos"))
+    for n, text in enumerate(sections):
+        if n:
+            body.append({"type": 14})
+        body.append({"type": 10, "content": text})
+    return _v2_container(body, accent=BRAND_COLOR)
+
+
+async def _send_v2_files(method: str, url: str, payload: dict, files: list) -> Optional[dict]:
+    """POST/PATCH a V2 message with files (multipart). On an edit the files replace the old ones."""
+    body = {k: v for k, v in payload.items()}
+    body["attachments"] = [{"id": n, "filename": name} for n, (name, _) in enumerate(files)]
+    form = aiohttp.FormData()
+    form.add_field("payload_json", json.dumps(body), content_type="application/json")
+    for n, (name, path) in enumerate(files):
+        with open(path, "rb") as fh:
+            form.add_field(f"files[{n}]", fh.read(), filename=name)
+    headers = {"Authorization": f"Bot {CONFIG['token']}"}
+    async with aiohttp.ClientSession() as session:
+        async with session.request(method, url, data=form, headers=headers) as resp:
+            if resp.status not in (200, 201):
+                log.error("Panel %s failed %s: %s", method, resp.status, await resp.text())
+                return None
+            return await resp.json()
+
+
+async def _post_store(channel: discord.abc.Messageable, ping_role_id: int = 0) -> Optional[int]:
+    media, files = _store_banners()
+    payload = _store_panel_payload(media, ping_role_id)
+    if not files:
+        return await _post_channel_v2(channel, payload)
+    data = await _send_v2_files("POST", f"https://discord.com/api/v10/channels/{channel.id}/messages", payload, files)
+    return int(data["id"]) if data else None
+
+
+async def _edit_store(channel_id: int, message_id: int) -> bool:
+    """Used by /refresh: the ping isn't sent again (an edit never pings)."""
+    media, files = _store_banners()
+    payload = _store_panel_payload(media)
+    if not files:
+        return await _edit_message_v2(channel_id, message_id, payload)
+    body = {"flags": payload["flags"], "components": payload["components"]}
+    url = f"https://discord.com/api/v10/channels/{channel_id}/messages/{message_id}"
+    return await _send_v2_files("PATCH", url, body, files) is not None
 
 
 def _changelog_payload(product_ref: str, date: str, added: str, removed: str) -> dict:
@@ -744,12 +1203,49 @@ def _changelog_payload(product_ref: str, date: str, added: str, removed: str) ->
 # ─── TICKET SYSTEM ────────────────────────────────────────────────────────────
 
 _ticket_lock = asyncio.Lock()
+_tickets_locked: bool = False   # set by /locktickets, persisted in bot_settings
+
+
+def _setting_get(key: str, default: str = "") -> str:
+    if DB is None:
+        return default
+    row = DB.execute("SELECT value FROM bot_settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def _setting_set(key: str, value: str) -> None:
+    DB.execute("INSERT OR REPLACE INTO bot_settings (key, value) VALUES (?,?)", (key, value))
+    DB.commit()
 
 async def _next_ticket_number(guild_id: int) -> int:
     row = DB.execute(
         "SELECT COUNT(*) AS cnt FROM tickets WHERE guild_id=? AND bot_source='void'", (str(guild_id),)
     ).fetchone()
     return (row["cnt"] or 0) + 1
+
+
+async def _ticket_cats_to_bottom(guild: discord.Guild) -> None:
+    """Keeps the ticket categories below every other category, so tickets open at the bottom of the server
+    (added 2026-12-13). Read fresh from Discord, since a category made a moment ago may not be cached yet.
+    A failure here is logged and never stops a ticket from opening."""
+    try:
+        names = {c["cat_name"].upper() for c in TICKET_CATEGORIES.values()} | {"TICKETS"}
+        ids = {CONFIG.get(c.get("config_key", ""), 0) for c in TICKET_CATEGORIES.values()}
+        ids.add(CONFIG.get("ticket_category_id", 0))
+        # the raw list: discord.py's own fetch_channels() gives up on channel kinds it doesn't know
+        http = guild._state.http
+        cats = sorted((c for c in await http.get_all_guild_channels(guild.id) if c["type"] == 4),
+                      key=lambda c: (c.get("position", 0), int(c["id"])))
+        is_ticket = lambda c: int(c["id"]) in ids or c["name"].upper() in names
+        want = [c for c in cats if not is_ticket(c)] + [c for c in cats if is_ticket(c)]
+        if [c["id"] for c in want] == [c["id"] for c in cats]:
+            return
+        await http.bulk_channel_update(
+            guild.id, [{"id": c["id"], "position": n} for n, c in enumerate(want)],
+            reason="Ticket categories go at the bottom of the server")
+        log.info("Moved the ticket categories to the bottom of the server")
+    except Exception as ex:
+        log.warning("couldn't move the ticket categories to the bottom: %s", ex)
 
 
 async def _ticket_parent(guild: discord.Guild, category_id: str):
@@ -783,6 +1279,7 @@ async def _ticket_parent(guild: discord.Guild, category_id: str):
     if not ticket_cat:
         cat_name = cat.get("cat_name", "Tickets")
         ticket_cat = await guild.create_category(cat_name)
+    await _ticket_cats_to_bottom(guild)
     return ticket_cat
 
 
@@ -811,6 +1308,11 @@ def _ticket_overwrites(guild: discord.Guild, member) -> dict:
 
 
 async def _open_ticket(interaction: discord.Interaction, category_id: str, stripe_id: str = "") -> None:
+    if _tickets_locked and category_id in ("purchase", "stripe") and not _is_staff(interaction):
+        await interaction.response.send_message(
+            "Purchase tickets are currently closed. Please check back later.", ephemeral=True
+        )
+        return
     async with _ticket_lock:
         cat = TICKET_CATEGORIES.get(category_id)
         if not cat:
@@ -848,6 +1350,8 @@ async def _open_ticket(interaction: discord.Interaction, category_id: str, strip
 
         # Stripe tickets: other tickets that were given the same Stripe ID (looked up before this one is saved)
         stripe_seen = _stripe_id_tickets(guild.id, stripe_id) if stripe_id else []
+        # ...and which Discord account placed the website order behind it (2026-12-19)
+        stripe_owner_line = _stripe_owner_text(await _site_stripe_owner(stripe_id), interaction.user) if stripe_id else ""
 
         # notes "Stripe payment <id>": Confirm Payment reads the Stripe ID from there
         DB.execute(
@@ -879,6 +1383,8 @@ async def _open_ticket(interaction: discord.Interaction, category_id: str, strip
                 f"{ui_v2.icon('card')}**Stripe ID:** `{stripe_id}`\n"
                 f"-# {_stripe_kind(stripe_id)} - staff will check this payment in Stripe.{seen}"
             )})
+            if stripe_owner_line:
+                body.append({"type": 10, "content": stripe_owner_line})
             body.append({"type": 14})
         body.append({"type": 10, "content": (
             f"{bullet}Describe your issue or request below.\n"
@@ -896,7 +1402,7 @@ async def _open_ticket(interaction: discord.Interaction, category_id: str, strip
         elif admin_role_id:
             ping_parts.append(f"<@&{admin_role_id}>")
         ping_parts += [p for p in _ticket_role_pings() if p not in ping_parts]
-        await channel.send(content=" ".join(ping_parts), view=TicketControlView())
+        await channel.send(content=" ".join(ping_parts), view=TicketControlView(category=category_id))
 
         await interaction.followup.send(
             f"Your ticket has been opened: {channel.mention}", ephemeral=True
@@ -986,9 +1492,52 @@ async def _open_site_ticket(req: dict) -> dict:
     elif admin_role_id:
         ping_parts.append(f"<@&{admin_role_id}>")
     ping_parts += [p for p in _ticket_role_pings() if p not in ping_parts]
-    await channel.send(content=" ".join(ping_parts), view=TicketControlView())
+    await channel.send(content=" ".join(ping_parts), view=TicketControlView(category=category_id))
     log.info("Opened website ticket %04d for %s (order %s)", num, member.id, order)
     return {"status": "open", "guild_id": str(guild.id), "channel_id": str(channel.id)}
+
+
+# ─── PAYMENTS OPEN / CLOSED (follows the website, 2026-12-20) ─────────────────
+# The website's admin page has a "Payments open" switch per plan. Every 30 seconds this reads the website's
+# /api/plans; when a plan's switch changes, that product's posted panel is edited so its Buy Now button is
+# greyed out ("Payments Closed") or back. Plans are matched by slug: public, private, group.
+
+_PAYMENTS_OPEN: dict = {}            # product id -> False while its payments are closed (missing = open)
+_payments_task: Optional[asyncio.Task] = None
+PAYMENTS_POLL_SECONDS = 30
+
+
+async def _payments_watch_loop() -> None:
+    url = CONFIG["site_url"].rstrip("/") + "/api/plans"
+    shown: dict = {pid: True for pid in PRODUCTS}   # posted panels start out open
+    async with aiohttp.ClientSession(headers={"User-Agent": "VoidBot (payments switch)"}) as sess:
+        while not bot.is_closed():
+            try:
+                async with sess.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                    if resp.status != 200:
+                        raise RuntimeError(f"HTTP {resp.status}")
+                    data = await resp.json(content_type=None)
+                now = {pl.get("slug"): pl.get("payments_open", True) is not False for pl in data.get("plans") or []}
+                for pid in PRODUCTS:
+                    _PAYMENTS_OPEN[pid] = now.get(pid, True)
+                changed = [pid for pid in PRODUCTS if _PAYMENTS_OPEN[pid] != shown.get(pid)]
+                if changed:
+                    panels = {r["key"]: r for r in _get_panels()}
+                    for pid in changed:
+                        row = panels.get(f"product_{pid}")
+                        ok = True
+                        if row:
+                            ok = await _edit_message_v2(int(row["channel_id"]), int(row["message_id"]),
+                                                        _product_panel_payload(pid))
+                        if ok:
+                            shown[pid] = _PAYMENTS_OPEN[pid]
+                        log.info("Payments %s for %s: panel %s", "open" if _PAYMENTS_OPEN[pid] else "closed", pid,
+                                 "updated" if row and ok else "not posted" if not row else "edit FAILED")
+            except asyncio.CancelledError:
+                raise
+            except Exception as ex:
+                log.warning("Payments switch: couldn't read %s: %s", url, ex)
+            await asyncio.sleep(PAYMENTS_POLL_SECONDS)
 
 
 async def _site_ticket_loop() -> None:
@@ -1102,6 +1651,99 @@ def _stripe_kind(stripe_id: str) -> str:
     return _STRIPE_KINDS.get(prefix, "Not a usual Stripe ID format")
 
 
+async def _site_stripe_owner(stripe_id: str) -> Optional[dict]:
+    """Ask voidbp.com which Discord account placed the order behind this Stripe ID.
+    {"found": False} when no website order has it; None when the website can't be asked."""
+    key = CONFIG.get("site_lookup_key")
+    if not key:
+        return None
+    headers = {"Authorization": f"Bearer {key}", "User-Agent": "VoidBot (stripe tickets)"}
+    try:
+        async with aiohttp.ClientSession(headers=headers) as sess:
+            async with sess.get(f"{CONFIG['site_url'].rstrip('/')}/api/bot/stripe-order", params={"id": stripe_id},
+                                timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                data = await resp.json(content_type=None)
+                if resp.status == 200 and isinstance(data, dict) and data.get("ok"):
+                    return data
+                log.warning("Website Stripe lookup %s: HTTP %s %s", stripe_id, resp.status, data)
+    except Exception as ex:
+        log.warning("Website Stripe lookup %s failed: %s", stripe_id, ex)
+    return None
+
+
+def _stripe_owner_text(owner: Optional[dict], opener: discord.abc.User) -> str:
+    """The ticket card's line on whether the website order was placed by the same Discord account."""
+    if owner is None:
+        return f"{ui_v2.icon('warn')}**Website order:** couldn't check voidbp.com for this Stripe ID right now."
+    if not owner.get("found"):
+        return (f"{ui_v2.icon('info')}**Website order:** none found for this Stripe ID, so it can't be matched "
+                "to a Discord account.\n-# It may be a receipt number, or bought outside voidbp.com.")
+    o = owner.get("order") or {}
+    plan = " · ".join(str(x) for x in (o.get("plan"), {"month": "1 Month", "quarter": "3 Months", "half": "6 Months",
+                                                        "lifetime": "Lifetime"}.get(o.get("term"), o.get("term")),
+                                       o.get("status")) if x)
+    buyer_id = str(o.get("discord_id") or "")
+    if buyer_id and buyer_id == str(opener.id):
+        return (f"{ui_v2.icon('ok')}**Same Discord** as the voidbp.com order: {opener.mention} placed it.\n"
+                f"-# Order #{o.get('id')} · {plan}")
+    who = f"`@{o.get('username')}` (`{buyer_id}`)" if buyer_id else "an account the website doesn't know"
+    return (f"{ui_v2.icon('error')}**Different Discord!** This voidbp.com order was placed by {who}, "
+            f"not {opener.mention}.\n-# Order #{o.get('id')} · {plan} · staff: check before handing out a key.")
+
+
+_TERM_TO_DURATION = {"month": "1month", "quarter": "3months", "half": "6months", "lifetime": "lifetime"}
+
+
+def _stripe_used(stripe_id: str, order: Optional[dict] = None) -> Optional[str]:
+    """2026-12-20: a Stripe ID works once. The invoice of the payment already confirmed with this Stripe ID
+    (or with the same voidbp.com order under another of its IDs), else None."""
+    ids = {x for x in (stripe_id, (order or {}).get("stripe_payment_intent"), (order or {}).get("stripe_id")) if x}
+    for sid in ids:
+        row = DB.execute(
+            "SELECT invoice_id FROM payments WHERE notes = ? OR notes LIKE ? LIMIT 1",
+            (f"Stripe {sid}", f"Stripe {sid} -%"),
+        ).fetchone() or DB.execute(
+            "SELECT invoice_id FROM tickets WHERE notes = ? AND invoice_id IS NOT NULL AND invoice_id != '' LIMIT 1",
+            (f"Stripe payment {sid}",),
+        ).fetchone()
+        if row:
+            return row["invoice_id"]
+    if (order or {}).get("id"):
+        row = DB.execute("SELECT invoice_id FROM payments WHERE notes LIKE ? LIMIT 1",
+                         (f"%Website order #{order['id']} (auto)%",)).fetchone()
+        if row:
+            return row["invoice_id"]
+    return None
+
+
+def _auto_confirm_check(owner: Optional[dict], order: dict, ticket, stripe_id: str):
+    """Can Confirm Payment go through on its own for this Stripe ticket? (stop, reason): reason None = yes;
+    stop True = don't confirm at all (refunded, already done); otherwise staff pick by hand, told why."""
+    if owner is None:
+        return False, f"{ui_v2.icon('warn')}Couldn't reach voidbp.com to check this Stripe ID, so pick by hand."
+    if not owner.get("found"):
+        return False, (f"{ui_v2.icon('info')}No voidbp.com order has this Stripe ID (a receipt number, or bought "
+                       "outside the website?), so pick by hand.")
+    status = order.get("status")
+    if status == "refunded":
+        return True, (f"{ui_v2.icon('error')}voidbp.com order **#{order.get('id')}** was **refunded**. "
+                      "Don't hand out a key for it.")
+    if status != "paid":
+        return False, (f"{ui_v2.icon('warn')}voidbp.com order **#{order.get('id')}** isn't paid "
+                       f"(it's **{status}**). Check Stripe before confirming.")
+    done = _stripe_used(stripe_id, order)
+    if done:
+        return True, (f"{ui_v2.icon('error')}This purchase was already confirmed: invoice `{done}`. "
+                      "A Stripe ID only works once.")
+    if str(order.get("discord_id") or "") != str(ticket["discord_id"]):
+        return False, (f"{ui_v2.icon('error')}**Different Discord!** voidbp.com order **#{order.get('id')}** was "
+                       f"placed by `@{order.get('username')}`, not the person in this ticket. Check, then pick by hand.")
+    if order.get("plan_slug") not in ("public", "private", "group") or order.get("term") not in _TERM_TO_DURATION:
+        return False, (f"{ui_v2.icon('warn')}voidbp.com order **#{order.get('id')}** is for a plan the bot doesn't "
+                       f"know (`{order.get('plan_slug')}` / `{order.get('term')}`), so pick by hand.")
+    return False, None
+
+
 def _stripe_id_tickets(guild_id: int, stripe_id: str) -> list:
     """Ticket numbers that were already opened with this Stripe ID."""
     rows = DB.execute(
@@ -1136,6 +1778,13 @@ class StripeTicketModal(discord.ui.Modal, title="Stripe purchase"):
                 ephemeral=True,
             )
             return
+        if _stripe_used(stripe_id):     # 2026-12-20: a confirmed Stripe ID can't open another ticket
+            await interaction.response.send_message(
+                "That Stripe ID has **already been used**: its payment was confirmed and the key handed out. "
+                "A Stripe ID only works once. If you think this is wrong, open a **Support** ticket.",
+                ephemeral=True,
+            )
+            return
         await _open_ticket(interaction, "stripe", stripe_id=stripe_id)
 
 
@@ -1162,6 +1811,7 @@ class _ProductSelect(discord.ui.Select):
             options=[
                 discord.SelectOption(label="Public",  value="public"),
                 discord.SelectOption(label="Private", value="private"),
+                discord.SelectOption(label="Group",   value="group"),      # added 2026-12-16
             ],
             row=0,
         )
@@ -1170,14 +1820,15 @@ class _ProductSelect(discord.ui.Select):
 
 
 class _DurationSelect(discord.ui.Select):
+    """Plan length (back 2026-12-20, for the 1, 3 and 6 month plans). Nothing picked = Lifetime."""
     def __init__(self):
         super().__init__(
-            placeholder="Select duration...",
+            placeholder="Plan length (default: Lifetime)...",
             options=[
-                discord.SelectOption(label="Lifetime", value="lifetime"),
                 discord.SelectOption(label="1 Month",  value="1month"),
                 discord.SelectOption(label="3 Months", value="3months"),
-                discord.SelectOption(label="1 Year",   value="1year"),
+                discord.SelectOption(label="6 Months", value="6months"),
+                discord.SelectOption(label="Lifetime", value="lifetime"),
             ],
             row=1,
         )
@@ -1196,9 +1847,12 @@ class ConfirmPaymentSelectView(discord.ui.View):
     @discord.ui.button(label="Continue", style=discord.ButtonStyle.success, row=2)
     async def continue_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         product  = self.prod_select.values[0] if self.prod_select.values else None
-        duration = self.dur_select.values[0]  if self.dur_select.values  else "lifetime"
+        duration = self.dur_select.values[0] if self.dur_select.values else "lifetime"
         if not product:
             await interaction.response.send_message("Select a product first.", ephemeral=True)
+            return
+        if product == "group" and duration != "lifetime":
+            await interaction.response.send_message("Group is sold as Lifetime only: pick Lifetime.", ephemeral=True)
             return
         await interaction.response.send_modal(ConfirmPaymentNotesModal(product, duration))
 
@@ -1219,6 +1873,13 @@ class ConfirmPaymentNotesModal(discord.ui.Modal, title="Confirm Payment"):
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
+        await _do_confirm_payment(interaction, self.product, self.duration, self.notes_input.value.strip())
+
+
+async def _do_confirm_payment(interaction: discord.Interaction, product: str, duration: str, notes_value: str = "",
+                              auto_line: str = "") -> None:
+        """Confirm a ticket's payment: key, invoice, DM. The interaction must already be deferred (ephemeral).
+        Used by the Confirm Payment notes modal, and on its own for paid voidbp.com orders (2026-12-20)."""
         channel = interaction.channel
 
         ticket = DB.execute(
@@ -1235,11 +1896,20 @@ class ConfirmPaymentNotesModal(discord.ui.Modal, title="Confirm Payment"):
                 ephemeral=True,
             )
             return
+        _sid = _ticket_stripe_id(ticket)
+        if _sid:                         # 2026-12-20: a Stripe ID works once, through any path
+            _owner = await _site_stripe_owner(_sid)
+            _used = _stripe_used(_sid, (_owner or {}).get("order"))
+            if _used:
+                await interaction.followup.send(
+                    f"{ui_v2.icon('error')}This Stripe ID was already used: its payment was confirmed as invoice "
+                    f"`{_used}`. A Stripe ID only works once, so nothing was confirmed.", ephemeral=True)
+                return
 
         user_id = int(ticket["discord_id"])
 
-        prod = self.product
-        dur  = self.duration
+        prod = product
+        dur  = duration
 
         delta     = DURATION_MAP[dur]
         exp_iso   = None
@@ -1273,9 +1943,9 @@ class ConfirmPaymentNotesModal(discord.ui.Modal, title="Confirm Payment"):
 
         # Pull an unclaimed key from pool, or generate one
         pool_row = DB.execute(
-            "SELECT * FROM key_pool WHERE product=? AND claimed=0 ORDER BY created_at ASC LIMIT 1",
+            "SELECT * FROM key_pool WHERE product=? AND claimed=0 AND expires_at IS NULL ORDER BY created_at ASC LIMIT 1",
             (prod,)
-        ).fetchone()
+        ).fetchone() if exp_iso is None else None   # a 1/3/6 month sale gets a new key with its end date
 
         prefix = CONFIG.get("key_prefix", "VD")
         if pool_row:
@@ -1291,7 +1961,7 @@ class ConfirmPaymentNotesModal(discord.ui.Modal, title="Confirm Payment"):
             await _sync_key_to_auth(key, prod, exp_iso)
 
         invoice_id = _gen_invoice_id()
-        notes_txt  = self.notes_input.value.strip()
+        notes_txt  = notes_value
         stripe_id  = _ticket_stripe_id(ticket)   # Stripe tickets: keep the Stripe ID with the payment
         if stripe_id and stripe_id not in notes_txt:
             notes_txt = f"Stripe {stripe_id}" + (f" - {notes_txt}" if notes_txt else "")
@@ -1326,18 +1996,22 @@ class ConfirmPaymentNotesModal(discord.ui.Modal, title="Confirm Payment"):
         # DM the user
         try:
             user_obj = await bot.fetch_user(user_id)
+            is_owner = prod == "group"                       # 2026-12-16: a Group purchase is the group owner's
             dm_card = Card(
-                title=f"Payment Confirmed - {CONFIG.get('brand_name', 'Void')}",
+                title=f"Payment Confirmed - {CONFIG.get('brand_name', 'Void')}"
+                      + (" (Group Owner)" if is_owner else ""),
                 description=(
-                    "Your payment has been received. Use your Invoice ID to verify "
-                    "in the customer Discord and gain access."
+                    ("You own this **Group**. This is your **Group Owner** Invoice ID. " if is_owner else
+                     "Your payment has been received. ")
+                    + "Use your Invoice ID to verify in the customer Discord and gain access."
                 ),
                 color=BRAND_COLOR,
                 icon="card",
             )
             dm_card.add_field(name="Product",   value=f"`{prod}`", inline=True)
             dm_card.add_field(name="Valid For", value=exp_label,   inline=True)
-            dm_card.add_field(name="Invoice ID", value=f"```\n{invoice_id}\n```", inline=False)
+            dm_card.add_field(name="Group Owner Invoice ID" if is_owner else "Invoice ID",
+                              value=f"```\n{invoice_id}\n```", inline=False)
             dm_card.set_footer(
                 text="Use this Invoice ID to verify in the customer Discord."
             )
@@ -1356,21 +2030,37 @@ class ConfirmPaymentNotesModal(discord.ui.Modal, title="Confirm Payment"):
             saved = await _site_confirm_order(site_order, invoice_id, str(interaction.user))
             site_status = f" | Website order `{site_order}`: " + ("updated" if saved else "NOT updated (see the bot log)")
         await interaction.followup.send(
-            f"Payment confirmed. Invoice `{invoice_id}` | Key `{key[:8]}...` | DM: {dm_status}{site_status}",
+            f"Payment confirmed. Invoice `{invoice_id}`{auto_line}",   # just the invoice id (2026-12-15); the rest is logged
             ephemeral=True,
         )
+        if prod == "group":                                     # 2026-12-16: how the owner's members get added
+            try:
+                await channel.send(view=Card(
+                    "Your Group",
+                    f"<@{user_id}> you own this Group. Your group holds **5 people, counting you** to start.\n\n"
+                    f"{ui_v2.icon('arrow')}Tell each of your members to open a **Purchase** ticket in this Discord "
+                    "and say they're joining your group.\n"
+                    f"{ui_v2.icon('arrow')}Staff add them, and each one gets their **own Invoice ID** by DM.\n"
+                    "-# Members don't see each other's invoices or tickets.",
+                    color=BRAND_COLOR, icon="user").view(),
+                    allowed_mentions=discord.AllowedMentions(users=[discord.Object(user_id)]))
+            except Exception as ex:
+                log.warning("Group owner note failed in %s: %s", channel.id, ex)
         log.info(
-            "Payment confirmed user=%s invoice=%s key=%s... by %s",
-            user_id, invoice_id, key[:8], interaction.user.id,
+            "Payment confirmed user=%s invoice=%s key=%s... by %s | DM: %s%s",
+            user_id, invoice_id, key[:8], interaction.user.id, dm_status, site_status,
         )
 
 
-# ─── CUSTOMER INVITE (purchase tickets, added 2026-12-11) ─────────────────────
-# Staff press Customer Invite in a purchase or Stripe ticket: the customer bot (it's in the customer Discord,
-# this bot isn't) makes an invite that works once and runs out after 5 minutes, posted in the ticket for the buyer.
+# ─── DISCORD INVITE (customer + media tickets) ────────────────────────────────
+# Staff press Customer Invite in a ticket: the target bot (customer or media) generates a one-time,
+# 5-minute invite to its Discord, and this bot posts it in the ticket channel.
 
-async def _ask_customer_invite(discord_id: int, reason: str) -> dict:
-    url = (CONFIG.get("customer_bot_url") or "").rstrip("/") + "/invite"
+async def _ask_invite(bot_url: str, discord_id: int, reason: str, label: str = "bot") -> dict:
+    """Call bot_url/invite and return its response dict."""
+    if not bot_url:
+        return {"ok": False, "error": f"bot URL not configured (set VOID_{label.upper()}_BOT_URL)"}
+    url = bot_url.rstrip("/") + "/invite"
     body = {"api_key": CONFIG.get("internal_api_key", ""), "discord_id": str(discord_id), "reason": reason[:400]}
     try:
         async with aiohttp.ClientSession() as session:
@@ -1378,19 +2068,24 @@ async def _ask_customer_invite(discord_id: int, reason: str) -> dict:
                 data = await resp.json(content_type=None)
                 return data if isinstance(data, dict) else {"ok": False, "error": f"HTTP {resp.status}"}
     except Exception as ex:
-        log.warning("Customer invite request failed: %s", ex)
-        return {"ok": False, "error": "the customer bot didn't answer"}
+        log.warning("%s invite request failed: %s", label, ex)
+        return {"ok": False, "error": f"the {label} bot didn't answer"}
+
+
+# Keep the old name so the /customerinvite slash command still works unchanged
+async def _ask_customer_invite(discord_id: int, reason: str) -> dict:
+    return await _ask_invite(CONFIG.get("customer_bot_url", ""), discord_id, reason, label="customer")
 
 
 def _customer_invite_payload(customer_id: int, url: str, expires_at: int, staff, guild_name: str,
                              invoice_id: Optional[str]) -> dict:
     bullet = ui_v2.icon("dot") or "- "
     lines = [
-        f"### {ui_v2.icon('link')}Customer Discord Invite",
+        f"### {ui_v2.icon('link')}Discord Invite",
         f"<@{customer_id}>, here's your invite to **{guild_name}**.",
         f"{bullet}It works **once** and runs out <t:{expires_at}:R>.",
     ]
-    if invoice_id:   # payment confirmed: the same ID they got in their DMs
+    if invoice_id:
         lines.append(f"{bullet}Once you're in, verify in **#verify** with your Invoice ID: `{invoice_id}`")
     lines.append(f"-# Sent by {staff.mention}")
     btn = {"type": 2, "style": 5, "label": f"Join {guild_name}"[:80], "url": url}
@@ -1399,38 +2094,179 @@ def _customer_invite_payload(customer_id: int, url: str, expires_at: int, staff,
         btn["emoji"] = em
     payload = _v2_container([{"type": 10, "content": "\n".join(lines)}, {"type": 1, "components": [btn]}],
                             accent=BRAND_COLOR)
-    payload["allowed_mentions"] = {"parse": [], "users": [str(customer_id)]}   # pings the buyer only
+    payload["allowed_mentions"] = {"parse": [], "users": [str(customer_id)]}
     return payload
 
 
-async def _send_customer_invite(interaction: discord.Interaction, ticket) -> str:
-    """Make the invite and post it in the ticket. Returns what to tell the staff member."""
-    customer_id = int(ticket["discord_id"])
-    res = await _ask_customer_invite(
-        customer_id, f"Ticket #{ticket['ticket_num']} ({interaction.channel.name}) for {customer_id}, "
-                     f"sent by {interaction.user} ({interaction.user.id})")
+async def _send_invite(interaction: discord.Interaction, ticket, bot_url: str,
+                       fallback_guild: str, label: str) -> str:
+    """Generic: ask bot_url for an invite, post the card in the ticket. Returns staff reply."""
+    member_id = int(ticket["discord_id"])
+    reason = (f"Ticket #{ticket['ticket_num']} ({interaction.channel.name}) for {member_id}, "
+              f"sent by {interaction.user} ({interaction.user.id})")
+    res = await _ask_invite(bot_url, member_id, reason, label=label)
     if res.get("already_member"):
-        return f"<@{customer_id}> is already in the customer Discord, so no invite was made."
+        return f"<@{member_id}> is already in the {label} Discord, so no invite was made."
     if not res.get("ok") or not res.get("url"):
         return f"Couldn't make the invite: {res.get('error') or 'unknown error'}. Try again in a minute."
     expires = int(res.get("expires_at") or datetime.now(timezone.utc).timestamp() + 300)
-    payload = _customer_invite_payload(customer_id, res["url"], expires, interaction.user,
-                                       res.get("guild") or "the customer Discord", ticket["invoice_id"])
+    guild_name = res.get("guild") or fallback_guild
+    inv_id = ticket["invoice_id"] if label == "customer" else None
+    payload = _customer_invite_payload(member_id, res["url"], expires, interaction.user, guild_name, inv_id)
     if not await _post_channel_v2(interaction.channel, payload):
         return (f"The invite was made but couldn't be posted here. Give them this link "
                 f"(works once, runs out <t:{expires}:R>): {res['url']}")
-    log.info("Customer invite %s for %s in ticket %s by %s",
-             res.get("code"), customer_id, ticket["ticket_num"], interaction.user.id)
-    return f"Invite posted for <@{customer_id}>. It works once and runs out <t:{expires}:R>."
+    log.info("%s invite %s for %s in ticket %s by %s",
+             label, res.get("code"), member_id, ticket["ticket_num"], interaction.user.id)
+    return f"Invite posted for <@{member_id}>. It works once and runs out <t:{expires}:R>."
+
+
+def _send_customer_invite(interaction, ticket):
+    return _send_invite(interaction, ticket, CONFIG.get("customer_bot_url", ""), "the customer Discord", "customer")
+
+
+async def _send_media_invite(interaction: discord.Interaction, ticket) -> str:
+    """Post the permanent media Discord invite in the ticket channel."""
+    invite_url = CONFIG.get("media_invite_url", "")
+    if not invite_url:
+        return "No media invite URL configured (set VOID_MEDIA_INVITE_URL)."
+    member_id = int(ticket["discord_id"])
+    guild_name = "the media Discord"
+    bullet = ui_v2.icon("dot") or "- "
+    lines = [
+        f"### {ui_v2.icon('link')}Media Discord Invite",
+        f"<@{member_id}>, here's your invite to **{guild_name}**.",
+        f"{bullet}This is a permanent invite link.",
+        f"-# Sent by {interaction.user.mention}",
+    ]
+    btn = {"type": 2, "style": 5, "label": f"Join {guild_name}"[:80], "url": invite_url}
+    em = ui_v2.emoji_obj("link")
+    if em:
+        btn["emoji"] = em
+    payload = _v2_container([{"type": 10, "content": "\n".join(lines)}, {"type": 1, "components": [btn]}],
+                            accent=BRAND_COLOR)
+    payload["allowed_mentions"] = {"parse": [], "users": [str(member_id)]}
+    if not await _post_channel_v2(interaction.channel, payload):
+        return f"Couldn't post the invite here. Give them this link manually: {invite_url}"
+    log.info("Media invite posted for %s in ticket %s by %s",
+             member_id, ticket["ticket_num"], interaction.user.id)
+    return f"Media invite posted for <@{member_id}>."
+
+
+# ─── ADD / REMOVE PEOPLE IN A TICKET (added 2026-12-13) ───────────────────────
+# Staff bring another member into a ticket: /add, /remove, or the Add Member button under a new ticket.
+# Nothing is saved for it: the member's own permission on the ticket channel is the record, and it goes
+# with the channel when the ticket closes.
+
+def _open_ticket_here(interaction: discord.Interaction):
+    """The open ticket this channel belongs to, or None."""
+    if DB is None or interaction.channel is None:
+        return None
+    return DB.execute(
+        "SELECT * FROM tickets WHERE channel_id=? AND status='open'", (str(interaction.channel.id),)
+    ).fetchone()
+
+
+async def _ticket_add_member(interaction: discord.Interaction, member) -> tuple:
+    """Let ``member`` see and write in this ticket. Returns (added, why not)."""
+    channel = interaction.channel
+    if not isinstance(member, discord.Member):
+        return False, f"<@{member.id}> isn't in this server."
+    if member.bot:
+        return False, f"{member.mention} is a bot. Bots can't be added to tickets."
+    if channel.permissions_for(member).view_channel:
+        return False, f"{member.mention} can already see this ticket."
+    try:
+        await channel.set_permissions(
+            member, read_messages=True, send_messages=True, attach_files=True, embed_links=True,
+            read_message_history=True, reason=f"Added to the ticket by {interaction.user} ({interaction.user.id})",
+        )
+    except discord.Forbidden:
+        return False, "I'm not allowed to change who can see this channel."
+    except discord.HTTPException as ex:
+        return False, f"Discord refused to add {member.mention}: {ex}"
+    log.info("[tickets] %s added to %s by %s", member.id, channel.id, interaction.user.id)
+    return True, ""
+
+
+async def _ticket_remove_member(interaction: discord.Interaction, ticket, member) -> tuple:
+    """Take back what /add gave. Returns (removed, why not). The opener and staff can't be removed this way."""
+    channel = interaction.channel
+    if str(member.id) == str(ticket["discord_id"]):
+        return False, f"{member.mention} opened this ticket, so they can't be removed. Close the ticket instead."
+    if channel.overwrites_for(member).is_empty():
+        if channel.permissions_for(member).view_channel:
+            return False, f"{member.mention} sees this ticket through a staff role, so they can't be removed from it."
+        return False, f"{member.mention} isn't in this ticket."
+    try:
+        await channel.set_permissions(
+            member, overwrite=None, reason=f"Removed from the ticket by {interaction.user} ({interaction.user.id})"
+        )
+    except discord.Forbidden:
+        return False, "I'm not allowed to change who can see this channel."
+    except discord.HTTPException as ex:
+        return False, f"Discord refused to remove {member.mention}: {ex}"
+    log.info("[tickets] %s removed from %s by %s", member.id, channel.id, interaction.user.id)
+    return True, ""
+
+
+async def _ticket_say_added(interaction: discord.Interaction, members: list) -> None:
+    """The line everyone in the ticket sees. It pings the people who were added, so they find the ticket."""
+    names = ", ".join(m.mention for m in members)
+    try:
+        await interaction.channel.send(
+            f"{ui_v2.icon('user')}**{names} {'was' if len(members) == 1 else 'were'} added to this ticket by "
+            f"{interaction.user.mention}**",
+            allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=list(members)),
+        )
+    except Exception as ex:
+        log.warning("[tickets] couldn't post the 'added' line in %s: %s", interaction.channel.id, ex)
+
+
+class TicketAddView(discord.ui.View):
+    """The member picker the Add Member button opens (only the staff member who pressed it sees it)."""
+
+    def __init__(self):
+        super().__init__(timeout=180)
+
+    @discord.ui.select(cls=discord.ui.UserSelect, placeholder="Choose who to add", min_values=1, max_values=5)
+    async def pick(self, interaction: discord.Interaction, select: discord.ui.UserSelect):
+        if not _is_ticket_staff(interaction):
+            await interaction.response.send_message("Only staff can add people to tickets.", ephemeral=True)
+            return
+        if not _open_ticket_here(interaction):
+            await interaction.response.send_message("This ticket isn't open any more.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        added, problems = [], []
+        for member in select.values:
+            ok, why = await _ticket_add_member(interaction, member)
+            if ok:
+                added.append(member)
+            else:
+                problems.append(why)
+        if added:
+            await _ticket_say_added(interaction, added)
+        lines = ([f"Added {', '.join(m.mention for m in added)}."] if added else []) + problems
+        await interaction.edit_original_response(
+            content="\n".join(lines), view=None, allowed_mentions=discord.AllowedMentions.none()
+        )
 
 
 class TicketControlView(discord.ui.View):
-    def __init__(self):
+    def __init__(self, category: str = ""):
         super().__init__(timeout=None)
+        self.add_member.emoji = ui_v2.partial_emoji("user")
         self.confirm_payment.emoji = ui_v2.partial_emoji("card")
         self.customer_invite.emoji = ui_v2.partial_emoji("link")
         self.claim.emoji = ui_v2.partial_emoji("pin")
         self.close.emoji = ui_v2.partial_emoji("lock")
+        # When category is empty (bot.add_view rehydration) keep all buttons so
+        # existing purchase/stripe messages still work after a restart.
+        if category and category not in ("purchase", "stripe"):
+            self.remove_item(self.confirm_payment)
+        if category == "media":
+            self.customer_invite.label = "Media Invite"
 
     @discord.ui.button(label="Confirm Payment", style=discord.ButtonStyle.success,
                        custom_id="void_ticket_confirm_payment")
@@ -1452,8 +2288,33 @@ class TicketControlView(discord.ui.View):
                 "This button is for purchase and Stripe tickets only.", ephemeral=True
             )
             return
+        # 2026-12-20: a Stripe ticket whose ID matches a paid voidbp.com order goes through on its own, with the
+        # plan and length that were bought. Anything doubtful falls back to the picker, with the reason.
+        stripe_id = _ticket_stripe_id(ticket)
+        if stripe_id:
+            await interaction.response.defer(ephemeral=True)
+            owner = await _site_stripe_owner(stripe_id)
+            order = (owner or {}).get("order") or {}
+            stop, reason = _auto_confirm_check(owner, order, ticket, stripe_id)
+            if reason is None:
+                dur = _TERM_TO_DURATION[order["term"]]
+                label = {"1month": "1 Month", "3months": "3 Months", "6months": "6 Months", "lifetime": "Lifetime"}[dur]
+                log.info("Auto-confirming ticket %s from website order #%s (%s, %s)", ticket["ticket_num"],
+                         order.get("id"), order.get("plan_slug"), dur)
+                await _do_confirm_payment(
+                    interaction, order["plan_slug"], dur, f"Website order #{order.get('id')} (auto)",
+                    auto_line=(f"\n{ui_v2.icon('ok')}Done automatically from voidbp.com order **#{order.get('id')}**: "
+                               f"**{order.get('plan')}**, **{label}**."))
+                return
+            if stop:
+                await interaction.followup.send(reason, ephemeral=True)
+                return
+            await interaction.followup.send(
+                f"{reason}\nSelect the product and plan length, then click Continue. No length picked = Lifetime.",
+                view=ConfirmPaymentSelectView(), ephemeral=True)
+            return
         await interaction.response.send_message(
-            "Select the product and duration, then click Continue.",
+            "Select the product and plan length, then click Continue. No length picked = Lifetime.",
             view=ConfirmPaymentSelectView(),
             ephemeral=True,
         )
@@ -1469,13 +2330,17 @@ class TicketControlView(discord.ui.View):
             "SELECT * FROM tickets WHERE channel_id=? AND status='open'",
             (str(interaction.channel.id),)
         ).fetchone()
-        if not ticket or ticket["category"] not in ("purchase", "stripe"):
+        if not ticket:
             await interaction.response.send_message(
-                "This button is for purchase and Stripe tickets only.", ephemeral=True
+                "No open ticket found in this channel.", ephemeral=True
             )
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        await interaction.followup.send(await _send_customer_invite(interaction, ticket), ephemeral=True,
+        if ticket["category"] == "media":
+            msg = await _send_media_invite(interaction, ticket)
+        else:
+            msg = await _send_customer_invite(interaction, ticket)
+        await interaction.followup.send(msg, ephemeral=True,
                                         allowed_mentions=discord.AllowedMentions.none())
 
     @discord.ui.button(label="Claim", style=discord.ButtonStyle.primary,
@@ -1502,13 +2367,29 @@ class TicketControlView(discord.ui.View):
             f"{ui_v2.icon('pin')}**Claimed by {interaction.user.mention}**"
         )
 
+    @discord.ui.button(label="Add Member", style=discord.ButtonStyle.secondary,
+                       custom_id="void_ticket_add_member")
+    async def add_member(self, interaction: discord.Interaction, button: discord.ui.Button):
+        # Added 2026-12-13: staff pick up to five members to bring into this ticket
+        if not _is_ticket_staff(interaction):
+            await interaction.response.send_message("Only staff can add people to tickets.", ephemeral=True)
+            return
+        if not _open_ticket_here(interaction):
+            await interaction.response.send_message("No open ticket found in this channel.", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            "Pick who to add to this ticket. They'll be able to read it and write in it.",
+            view=TicketAddView(), ephemeral=True,
+        )
+
     @discord.ui.button(label="Close", style=discord.ButtonStyle.danger,
                        custom_id="void_ticket_close")
     async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         # Build transcript
-        lines = []
+        lines, msgs = [], []
         async for msg in interaction.channel.history(limit=500, oldest_first=True):
+            msgs.append(msg)
             ts = msg.created_at.strftime("%Y-%m-%d %H:%M")
             content = msg.content or ("[embed]" if msg.embeds else "[attachment]")
             lines.append(f"[{ts}] {msg.author.display_name}: {content}")
@@ -1521,6 +2402,25 @@ class TicketControlView(discord.ui.View):
         DB.commit()
 
         await interaction.followup.send("Closing in 5 seconds...")
+
+        # Ask the opener to rate the ticket: the staff who helped, and the product if they bought it (2026-12-20)
+        try:
+            row = DB.execute("SELECT id, discord_id, ticket_num, category, product FROM tickets WHERE channel_id=?",
+                             (str(interaction.channel.id),)).fetchone()
+            if row and row["discord_id"]:
+                opener = interaction.guild.get_member(int(row["discord_id"])) or await bot.fetch_user(int(row["discord_id"]))
+                ids = ({CONFIG.get("staff_role_id", 0), CONFIG.get("admin_role_id", 0)}
+                       | set(CONFIG.get("owner_role_ids") or ()) | set(CONFIG.get("ticket_role_ids") or ())) - {0}
+                is_staff = lambda m: any(r.id in ids for r in getattr(m, "roles", [])) or m.guild_permissions.administrator
+                extra = [interaction.user] if isinstance(interaction.user, discord.Member) else []
+                await ticket_reviews.send_prompt(
+                    opener, ticket_id=row["id"], ticket_num=row["ticket_num"],
+                    category=str(row["category"] or "ticket").replace("_", " ").title(),
+                    staff=ticket_reviews.staff_from_messages(msgs, opener.id, is_staff, extra),
+                    product=row["product"])
+        except Exception as ex:
+            log.warning("Review card for %s failed: %s", interaction.channel.name, ex)
+
         await asyncio.sleep(5)
         try:
             await interaction.channel.delete(reason=f"Closed by {interaction.user.display_name}")
@@ -1578,11 +2478,20 @@ async def _verify_after_captcha(interaction: discord.Interaction, values: dict) 
 # ─── BOT SETUP ────────────────────────────────────────────────────────────────
 
 intents = discord.Intents.default()
-# Profile status: "Watching discord.gg/voidbp" (VOID_STATUS_WATCHING changes it; empty turns it off). Added 2026-12-11.
-_watching = os.environ.get("VOID_STATUS_WATCHING", "discord.gg/voidbp").strip()
+# Members (2026-12-12): anti-raid (anti_raid.py) needs join events and the member list. Server Members Intent is
+# on for this bot in the Developer Portal; with it off there, the bot can't log in.
+intents.members = True
+# Message content (2026-12-12): server logs (server_logs.py) show the text of deleted and edited messages. Message
+# Content Intent is on for this bot in the Developer Portal. The bot has no ! commands, so nothing else changes.
+intents.message_content = True
+# Profile status: "Watching discord.gg/voidbyp" (VOID_STATUS_WATCHING changes it). Added 2026-12-11; the invite
+# was discord.gg/voidbp until 2026-12-12. An empty VOID_STATUS_WATCHING= line in void.env keeps this default:
+# start-bots.ps1 drops empty settings.
+_watching = os.environ.get("VOID_STATUS_WATCHING", "discord.gg/voidbyp").strip()
 bot = commands.Bot(
     command_prefix="!",
     intents=intents,
+    max_messages=5000,   # messages kept in memory, so a deleted one can be logged with its text (default 1000)
     activity=discord.Activity(type=discord.ActivityType.watching, name=_watching) if _watching else None,
 )
 tree = bot.tree
@@ -1616,15 +2525,30 @@ site_codes.setup(bot, tree, guild=_guild_obj(), config=CONFIG)
 
 @bot.event
 async def on_ready():
-    global DB, _site_task
+    global DB, _site_task, _giveaway_task, _tickets_locked
     if DB is None:
         DB = init_db(CONFIG["db_path"])
+    _tickets_locked = _setting_get("tickets_locked") == "1"
     log.info("Void Bot ready: %s", bot.user)
+    main_guild = bot.get_guild(CONFIG.get("guild_id", 0))
+    if main_guild:
+        await _cache_invites(main_guild)
+        await _ticket_cats_to_bottom(main_guild)
+    if _giveaway_task is None or _giveaway_task.done():
+        _giveaway_task = asyncio.create_task(_giveaway_loop())
+    global _group_task
+    if _group_task is None or _group_task.done():
+        _group_task = asyncio.create_task(_group_notify_loop())
     if CONFIG.get("site_api_key") and (_site_task is None or _site_task.done()):
         _site_task = asyncio.create_task(_site_ticket_loop())
         log.info("Website tickets: watching %s", CONFIG["site_url"])
+    global _payments_task
+    if _payments_task is None or _payments_task.done():
+        _payments_task = asyncio.create_task(_payments_watch_loop())
+        log.info("Payments switch: following %s/api/plans", CONFIG["site_url"].rstrip("/"))
     await ui_v2.sync_emojis(bot)
     bot.add_view(TicketControlView())
+    ticket_reviews.setup(bot, db_path=CONFIG["db_path"], source="void", server_name="Void")
     g = _guild_obj()
     await tree.sync(guild=g)
     log.info("Commands synced to guild %s", CONFIG["guild_id"])
@@ -1653,7 +2577,682 @@ async def on_interaction(interaction: discord.Interaction):
         await _start_verify(interaction)
         return
 
+# ─── INVITE TRACKER ──────────────────────────────────────────────────────────
+
+_invite_cache: dict[str, discord.Invite] = {}
+
+
+async def _cache_invites(guild: discord.Guild) -> None:
+    global _invite_cache
+    try:
+        invites = await guild.invites()
+        _invite_cache = {inv.code: inv for inv in invites}
+        for inv in invites:
+            if inv.inviter:
+                DB.execute(
+                    "INSERT OR REPLACE INTO invite_tracker (code, inviter_id, uses, created_at) VALUES (?,?,?,?)",
+                    (inv.code, str(inv.inviter.id), inv.uses, now_iso()),
+                )
+        DB.commit()
+    except discord.Forbidden:
+        log.warning("Invite tracker: missing Manage Guild permission")
+    except Exception as e:
+        log.warning("Invite tracker cache error: %s", e)
+
+
+@bot.event
+async def on_invite_create(invite: discord.Invite):
+    if invite.inviter:
+        _invite_cache[invite.code] = invite
+        DB.execute(
+            "INSERT OR REPLACE INTO invite_tracker (code, inviter_id, uses, created_at) VALUES (?,?,?,?)",
+            (invite.code, str(invite.inviter.id), 0, now_iso()),
+        )
+        DB.commit()
+
+
+@bot.event
+async def on_invite_delete(invite: discord.Invite):
+    _invite_cache.pop(invite.code, None)
+
+
+@bot.event
+async def on_member_join(member: discord.Member):
+    if member.guild.id != CONFIG.get("guild_id", 0):
+        return
+    before = {code: inv.uses for code, inv in _invite_cache.items()}
+    try:
+        after_invites = await member.guild.invites()
+    except Exception:
+        return
+    after = {inv.code: inv for inv in after_invites}
+    used_code = None
+    inviter_id = None
+    for code, inv in after.items():
+        old_uses = before.get(code, 0)
+        if inv.uses > old_uses:
+            used_code = code
+            inviter_id = str(inv.inviter.id) if inv.inviter else None
+            break
+    _invite_cache.clear()
+    _invite_cache.update(after)
+    if used_code and inviter_id:
+        DB.execute(
+            "INSERT INTO invite_joins (joined_at, member_id, invite_code, inviter_id) VALUES (?,?,?,?)",
+            (now_iso(), str(member.id), used_code, inviter_id),
+        )
+        DB.execute("UPDATE invite_tracker SET uses = uses + 1 WHERE code=?", (used_code,))
+        DB.commit()
+        log.info("Member %s joined via invite %s (inviter %s)", member.id, used_code, inviter_id)
+
+
+# ─── GIVEAWAY SYSTEM ─────────────────────────────────────────────────────────
+
+GIVEAWAY_EMOJI = "🎉"
+_giveaway_task: Optional[asyncio.Task] = None
+
+
+def _parse_duration(s: str) -> Optional[timedelta]:
+    import re as _r
+    m = _r.fullmatch(r"(\d+)\s*([smhd])", s.strip().lower())
+    if not m:
+        return None
+    n, unit = int(m.group(1)), m.group(2)
+    return {"s": timedelta(seconds=n), "m": timedelta(minutes=n),
+            "h": timedelta(hours=n),   "d": timedelta(days=n)}[unit]
+
+
+def _giveaway_embed(prize: str, host_id: str, winners_count: int,
+                    ends_at: datetime, ended: bool = False,
+                    winner_ids: list = None, min_invites: int = 0) -> discord.Embed:
+    ts = int(ends_at.timestamp())
+    if ended:
+        color = 0x36393f
+        title = "🎉 GIVEAWAY ENDED 🎉"
+        desc = f"**Prize:** {prize}\n**Hosted by:** <@{host_id}>"
+        if min_invites:
+            desc += f"\n**Invite Requirement:** {min_invites} invite{'s' if min_invites != 1 else ''}"
+        if winner_ids:
+            winners_str = ", ".join(f"<@{w}>" for w in winner_ids)
+            desc += f"\n**Winner{'s' if len(winner_ids) > 1 else ''}:** {winners_str}"
+        else:
+            desc += "\n**Winners:** No valid entries."
+        footer = "Ended"
+    else:
+        color = BRAND_COLOR
+        title = "🎉 GIVEAWAY 🎉"
+        req_line = f"\n> 🔗 Requires **{min_invites} invite{'s' if min_invites != 1 else ''}** to win" if min_invites else ""
+        desc = (
+            f"**Prize:** {prize}\n"
+            f"**Winners:** {winners_count}\n"
+            f"**Hosted by:** <@{host_id}>"
+            f"{req_line}\n\n"
+            f"React with {GIVEAWAY_EMOJI} to enter!\n"
+            f"Ends <t:{ts}:R> (<t:{ts}:f>)"
+        )
+        footer = f"{'1 winner' if winners_count == 1 else f'{winners_count} winners'} • Ends"
+    embed = discord.Embed(title=title, description=desc, color=color)
+    embed.set_footer(text=footer)
+    if not ended:
+        embed.timestamp = ends_at
+    return embed
+
+
+def _invite_count(discord_id: int) -> int:
+    """Total invites tracked for this user across all their invite codes."""
+    row = DB.execute(
+        "SELECT COALESCE(SUM(uses), 0) AS total FROM invite_tracker WHERE inviter_id=?",
+        (str(discord_id),)
+    ).fetchone()
+    return int(row["total"]) if row else 0
+
+
+async def _pick_winners(channel: discord.TextChannel, message_id: int,
+                        count: int, host_id: str, min_invites: int = 0) -> list:
+    try:
+        msg = await channel.fetch_message(message_id)
+    except Exception:
+        return []
+    reaction = discord.utils.get(msg.reactions, emoji=GIVEAWAY_EMOJI)
+    if not reaction:
+        return []
+    users = [u async for u in reaction.users() if not u.bot and str(u.id) != host_id]
+    if min_invites:
+        users = [u for u in users if _invite_count(u.id) >= min_invites]
+    if not users:
+        return []
+    import random
+    return [str(w.id) for w in random.sample(users, min(count, len(users)))]
+
+
+async def _end_giveaway(row) -> None:
+    channel = bot.get_channel(int(row["channel_id"]))
+    if not channel:
+        DB.execute("UPDATE giveaways SET ended=1 WHERE id=?", (row["id"],))
+        DB.commit()
+        return
+    min_inv = int(row["min_invites"]) if row["min_invites"] else 0
+    winner_ids = await _pick_winners(channel, int(row["message_id"]),
+                                     row["winners_count"], row["host_id"], min_invites=min_inv)
+    ends_at = datetime.fromisoformat(row["ends_at"])
+    embed = _giveaway_embed(row["prize"], row["host_id"], row["winners_count"],
+                            ends_at, ended=True, winner_ids=winner_ids, min_invites=min_inv)
+    try:
+        msg = await channel.fetch_message(int(row["message_id"]))
+        await msg.edit(embed=embed)
+    except Exception:
+        pass
+    DB.execute("UPDATE giveaways SET ended=1, winner_ids=? WHERE id=?",
+               (json.dumps(winner_ids), row["id"]))
+    DB.commit()
+    if winner_ids:
+        mention_str = " ".join(f"<@{w}>" for w in winner_ids)
+        await channel.send(
+            f"🎉 Congratulations {mention_str}! You won **{row['prize']}**!\n"
+            f"-# Hosted by <@{row['host_id']}>",
+            allowed_mentions=discord.AllowedMentions(users=[discord.Object(int(w)) for w in winner_ids]),
+        )
+    else:
+        note = f" Nobody had the required {min_inv} invite{'s' if min_inv != 1 else ''}." if min_inv else ""
+        await channel.send(
+            f"🎉 The giveaway for **{row['prize']}** ended with no valid entries.{note}",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+async def _giveaway_loop() -> None:
+    while not bot.is_closed():
+        try:
+            due = DB.execute(
+                "SELECT * FROM giveaways WHERE ended=0 AND ends_at <= ?", (now_iso(),)
+            ).fetchall()
+            for row in due:
+                try:
+                    await _end_giveaway(row)
+                except Exception as e:
+                    log.warning("Giveaway %s end error: %s", row["id"], e)
+                    DB.execute("UPDATE giveaways SET ended=1 WHERE id=?", (row["id"],))
+                    DB.commit()
+        except Exception as e:
+            log.warning("Giveaway loop error: %s", e)
+        await asyncio.sleep(15)
+
+
 # ─── SLASH COMMANDS ───────────────────────────────────────────────────────────
+
+_giveaway_grp = app_commands.Group(name="giveaway", description="Giveaway commands", guild_ids=[CONFIG.get("guild_id", 0)] if CONFIG.get("guild_id") else None)
+tree.add_command(_giveaway_grp)
+
+
+@_giveaway_grp.command(name="start", description="Start a giveaway")
+@app_commands.describe(
+    prize="What you're giving away",
+    duration="How long the giveaway lasts, e.g. 10m, 2h, 1d",
+    winners="Number of winners (default 1)",
+    min_invites="Minimum tracked invites a member must have to be eligible (0 = no requirement)",
+    channel="Channel to post in (defaults to current channel)",
+)
+async def cmd_giveaway_start(
+    interaction: discord.Interaction,
+    prize: str,
+    duration: str,
+    winners: int = 1,
+    min_invites: int = 0,
+    channel: Optional[discord.TextChannel] = None,
+):
+    if not _is_staff(interaction):
+        await interaction.response.send_message("No permission.", ephemeral=True)
+        return
+    delta = _parse_duration(duration)
+    if not delta:
+        await interaction.response.send_message(
+            "Invalid duration. Use `30s`, `10m`, `2h`, or `1d`.", ephemeral=True
+        )
+        return
+    if winners < 1 or winners > 20:
+        await interaction.response.send_message("Winners must be between 1 and 20.", ephemeral=True)
+        return
+    if min_invites < 0:
+        await interaction.response.send_message("min_invites can't be negative.", ephemeral=True)
+        return
+    target = channel or interaction.channel
+    ends_at = datetime.now(timezone.utc) + delta
+    await interaction.response.defer(ephemeral=True)
+    embed = _giveaway_embed(prize, str(interaction.user.id), winners, ends_at, min_invites=min_invites)
+    msg = await target.send(embed=embed)
+    await msg.add_reaction(GIVEAWAY_EMOJI)
+    DB.execute(
+        "INSERT INTO giveaways (channel_id, message_id, guild_id, prize, winners_count, host_id, ends_at, min_invites) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        (str(target.id), str(msg.id), str(interaction.guild.id),
+         prize, winners, str(interaction.user.id), ends_at.isoformat(), min_invites),
+    )
+    DB.commit()
+    inv_note = f" Requires **{min_invites} invite{'s' if min_invites != 1 else ''}** to win." if min_invites else ""
+    await interaction.followup.send(
+        f"Giveaway started in {target.mention}! Ends <t:{int(ends_at.timestamp())}:R>.{inv_note}", ephemeral=True
+    )
+
+
+@_giveaway_grp.command(name="end", description="End a giveaway early")
+@app_commands.describe(message_id="The ID of the giveaway message")
+async def cmd_giveaway_end(interaction: discord.Interaction, message_id: str):
+    if not _is_staff(interaction):
+        await interaction.response.send_message("No permission.", ephemeral=True)
+        return
+    row = DB.execute(
+        "SELECT * FROM giveaways WHERE message_id=? AND guild_id=? AND ended=0",
+        (message_id, str(interaction.guild.id))
+    ).fetchone()
+    if not row:
+        await interaction.response.send_message("No active giveaway found with that message ID.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    await _end_giveaway(row)
+    await interaction.followup.send("Giveaway ended.", ephemeral=True)
+
+
+@_giveaway_grp.command(name="reroll", description="Reroll winner(s) for an ended giveaway")
+@app_commands.describe(message_id="The ID of the giveaway message")
+async def cmd_giveaway_reroll(interaction: discord.Interaction, message_id: str):
+    if not _is_staff(interaction):
+        await interaction.response.send_message("No permission.", ephemeral=True)
+        return
+    row = DB.execute(
+        "SELECT * FROM giveaways WHERE message_id=? AND guild_id=?",
+        (message_id, str(interaction.guild.id))
+    ).fetchone()
+    if not row:
+        await interaction.response.send_message("No giveaway found with that message ID.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    channel = bot.get_channel(int(row["channel_id"]))
+    if not channel:
+        await interaction.followup.send("Can't find the giveaway channel.", ephemeral=True)
+        return
+    min_inv = int(row["min_invites"]) if row["min_invites"] else 0
+    winner_ids = await _pick_winners(channel, int(row["message_id"]),
+                                     row["winners_count"], row["host_id"], min_invites=min_inv)
+    DB.execute("UPDATE giveaways SET winner_ids=? WHERE id=?",
+               (json.dumps(winner_ids), row["id"]))
+    DB.commit()
+    if winner_ids:
+        mention_str = " ".join(f"<@{w}>" for w in winner_ids)
+        await channel.send(
+            f"🎉 Reroll! New winner{'s' if len(winner_ids) > 1 else ''}: {mention_str} won **{row['prize']}**!",
+            allowed_mentions=discord.AllowedMentions(users=[discord.Object(int(w)) for w in winner_ids]),
+        )
+        await interaction.followup.send(f"Rerolled: {mention_str}", ephemeral=True)
+    else:
+        await interaction.followup.send("No valid entries to reroll from.", ephemeral=True)
+
+
+@tree.command(name="invites", description="Show the invite leaderboard", guild=_guild_obj())
+@app_commands.describe(member="Show invites for a specific member (staff only)")
+async def cmd_invites(interaction: discord.Interaction, member: Optional[discord.Member] = None):
+    await interaction.response.defer()
+    if member and not _is_staff(interaction):
+        await interaction.followup.send("Only staff can look up another member's invites.", ephemeral=True)
+        return
+
+    if member:
+        rows = DB.execute(
+            "SELECT invite_code, COUNT(*) as cnt FROM invite_joins "
+            "WHERE inviter_id=? GROUP BY invite_code ORDER BY cnt DESC",
+            (str(member.id),)
+        ).fetchall()
+        total = sum(r["cnt"] for r in rows)
+
+        desc = f"**{total}** member{'s' if total != 1 else ''} joined using {member.mention}'s links."
+        if rows:
+            desc += "\n\n" + "\n".join(
+                f"`{r['invite_code']}` — {r['cnt']}"
+                for r in rows[:10]
+            )
+
+        embed = discord.Embed(description=desc, color=BRAND_COLOR)
+        embed.set_author(name=member.display_name, icon_url=member.display_avatar.url)
+        embed.set_footer(text=str(member.id))
+        await interaction.followup.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+    else:
+        rows = DB.execute(
+            "SELECT inviter_id, COUNT(*) as cnt FROM invite_joins "
+            "GROUP BY inviter_id ORDER BY cnt DESC LIMIT 10"
+        ).fetchall()
+
+        if not rows:
+            embed = discord.Embed(description="Nobody has invited anyone yet.", color=BRAND_COLOR)
+            await interaction.followup.send(embed=embed)
+            return
+
+        total_invites = sum(r["cnt"] for r in rows)
+        top = rows[0]["cnt"]
+
+        lines = []
+        for i, r in enumerate(rows, 1):
+            cnt = r["cnt"]
+            pct = cnt / top
+            filled = round(pct * 8)
+            bar = "▰" * filled + "▱" * (8 - filled)
+            rank = {1: "01", 2: "02", 3: "03"}.get(i, f"{i:02d}")
+            lines.append(f"`{rank}`  {bar}  <@{r['inviter_id']}> — **{cnt}**")
+
+        embed = discord.Embed(
+            title="Invite Leaderboard",
+            description="\n".join(lines),
+            color=BRAND_COLOR,
+        )
+        logo = CONFIG.get("logo_url", "")
+        if logo:
+            embed.set_thumbnail(url=logo)
+        embed.set_footer(text=f"{total_invites} total invites tracked")
+        embed.timestamp = datetime.now(timezone.utc)
+        await interaction.followup.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+
+@tree.command(name="invite", description="Create a tracked invite link", guild=_guild_obj())
+@app_commands.describe(channel="Channel the invite links to (defaults to current channel)")
+async def cmd_invite(interaction: discord.Interaction, channel: Optional[discord.TextChannel] = None):
+    await interaction.response.defer(ephemeral=True)
+    target = channel or interaction.channel
+    try:
+        inv = await target.create_invite(max_age=0, max_uses=0, unique=True,
+                                         reason=f"Tracked invite for {interaction.user}")
+    except discord.Forbidden:
+        await interaction.followup.send("I don't have permission to create invites in that channel.", ephemeral=True)
+        return
+    DB.execute(
+        "INSERT OR REPLACE INTO invite_tracker (code, inviter_id, uses, created_at) VALUES (?,?,?,?)",
+        (inv.code, str(interaction.user.id), 0, now_iso()),
+    )
+    DB.commit()
+    _invite_cache[inv.code] = inv
+    await interaction.followup.send(
+        f"**Invite created**\n"
+        f"- **Link:** {inv.url}\n"
+        f"- **Channel:** {target.mention}\n"
+        f"- **Expires:** Never\n"
+        f"-# Uses are tracked — check /invites to see your count.",
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+@tree.command(name="customerinvite", description="Send a customer Discord invite to a member", guild=_guild_obj())
+@app_commands.describe(
+    member="The member to invite to the customer Discord",
+    invoice_id="Their invoice ID, if payment is confirmed (shown in the invite message)",
+)
+async def cmd_customerinvite(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    invoice_id: Optional[str] = None,
+):
+    ids = (set(CONFIG.get("owner_role_ids") or ()) | {CONFIG.get("admin_role_id", 0)}) - {0}
+    if not any(r.id in ids for r in getattr(interaction.user, "roles", [])):
+        await interaction.response.send_message("Only owners and management can use this.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True, thinking=True)
+
+    res = await _ask_customer_invite(
+        member.id,
+        f"Manual invite for {member} ({member.id}), sent by {interaction.user} ({interaction.user.id})",
+    )
+
+    if res.get("already_member"):
+        await interaction.followup.send(
+            f"{member.mention} is already in the customer Discord.", ephemeral=True
+        )
+        return
+    if not res.get("ok") or not res.get("url"):
+        await interaction.followup.send(
+            f"Couldn't make the invite: {res.get('error') or 'unknown error'}. Try again in a moment.",
+            ephemeral=True,
+        )
+        return
+
+    expires = int(res.get("expires_at") or datetime.now(timezone.utc).timestamp() + 300)
+    guild_name = res.get("guild") or "the customer Discord"
+    inv_id = invoice_id.strip() if invoice_id else None
+    payload = _customer_invite_payload(member.id, res["url"], expires, interaction.user, guild_name, inv_id)
+
+    if not await _post_channel_v2(interaction.channel, payload):
+        await interaction.followup.send(
+            f"Invite made but couldn't post here. Give them this link (works once, expires <t:{expires}:R>): {res['url']}",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.followup.send(
+        f"Invite posted for {member.mention}. Works once, expires <t:{expires}:R>.", ephemeral=True
+    )
+    log.info("Manual customer invite %s for %s by %s", res.get("code"), member.id, interaction.user.id)
+
+
+def _is_owner(interaction: discord.Interaction) -> bool:
+    ids = (set(CONFIG.get("owner_role_ids") or ())) - {0}
+    return bool(ids and any(r.id in ids for r in getattr(interaction.user, "roles", [])))
+
+
+@tree.command(name="locktickets", description="Prevent members from opening new tickets", guild=_guild_obj())
+async def cmd_locktickets(interaction: discord.Interaction):
+    global _tickets_locked
+    if not _is_owner(interaction):
+        await interaction.response.send_message("Only owners can use this.", ephemeral=True)
+        return
+    _tickets_locked = True
+    _setting_set("tickets_locked", "1")
+    await interaction.response.send_message(
+        f"{ui_v2.icon('error')} **Purchase tickets locked.** Members can no longer open Purchase or Stripe tickets until an owner runs `/unlocktickets`. Support and other ticket types are unaffected.",
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+    log.info("[tickets] locked by %s (%s)", interaction.user, interaction.user.id)
+
+
+@tree.command(name="unlocktickets", description="Allow members to open tickets again", guild=_guild_obj())
+async def cmd_unlocktickets(interaction: discord.Interaction):
+    global _tickets_locked
+    if not _is_owner(interaction):
+        await interaction.response.send_message("Only owners can use this.", ephemeral=True)
+        return
+    _tickets_locked = False
+    _setting_set("tickets_locked", "0")
+    await interaction.response.send_message(
+        f"{ui_v2.icon('check')} **Purchase tickets unlocked.** Members can open Purchase and Stripe tickets again.",
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+    log.info("[tickets] unlocked by %s (%s)", interaction.user, interaction.user.id)
+
+
+@tree.command(name="add", description="Add a member to this ticket", guild=_guild_obj())
+@app_commands.describe(member="Who to add: they'll be able to read this ticket and write in it")
+async def cmd_ticket_add(interaction: discord.Interaction, member: discord.Member):
+    if not _is_ticket_staff(interaction):
+        await interaction.response.send_message("Only staff can add people to tickets.", ephemeral=True)
+        return
+    if not _open_ticket_here(interaction):
+        await interaction.response.send_message("Use this inside an open ticket.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    added, why = await _ticket_add_member(interaction, member)
+    if added:
+        await _ticket_say_added(interaction, [member])
+    await interaction.followup.send(f"Added {member.mention} to this ticket." if added else why, ephemeral=True,
+                                    allowed_mentions=discord.AllowedMentions.none())
+
+
+@tree.command(name="remove", description="Remove a member who was added to this ticket", guild=_guild_obj())
+@app_commands.describe(member="Who to remove: they'll no longer see this ticket")
+async def cmd_ticket_remove(interaction: discord.Interaction, member: discord.Member):
+    if not _is_ticket_staff(interaction):
+        await interaction.response.send_message("Only staff can remove people from tickets.", ephemeral=True)
+        return
+    ticket = _open_ticket_here(interaction)
+    if not ticket:
+        await interaction.response.send_message("Use this inside an open ticket.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    removed, why = await _ticket_remove_member(interaction, ticket, member)
+    if removed:
+        try:
+            await interaction.channel.send(
+                f"{ui_v2.icon('user')}**{member.mention} was removed from this ticket by {interaction.user.mention}**",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except Exception as ex:
+            log.warning("[tickets] couldn't post the 'removed' line in %s: %s", interaction.channel.id, ex)
+    await interaction.followup.send(f"Removed {member.mention} from this ticket." if removed else why, ephemeral=True,
+                                    allowed_mentions=discord.AllowedMentions.none())
+
+
+_CLOSE_CATEGORY_CHOICES = [
+    app_commands.Choice(name="All tickets",        value="all"),
+    app_commands.Choice(name="Purchase tickets",   value="purchase"),
+    app_commands.Choice(name="Stripe tickets",     value="stripe"),
+    app_commands.Choice(name="Support tickets",    value="support"),
+    app_commands.Choice(name="Management tickets", value="management"),
+]
+
+
+# ─── GROUP MEMBERS (2026-12-16) ───────────────────────────────────────────────
+# Members are added on the key website (Licenses > Group > Add member), which gives each one their own invoice
+# linked to the owner's. This bot sends each new member their invoice, privately: a DM that names nobody else,
+# plus a note in their own open ticket here.
+
+async def _group_member_dm(member_id: int, invoice_id: str) -> bool:
+    """DM a group member their own invoice. Names nobody else. True when it was sent."""
+    try:
+        user_obj = await bot.fetch_user(member_id)
+        card = Card(
+            title=f"Group Access - {CONFIG.get('brand_name', 'Void')} (Group Member)",
+            description=("You've been added to a **Group**. This is your own **Group Member** Invoice ID: use it to "
+                         "verify in the customer Discord, then open a **First Time Setup** ticket."),
+            color=BRAND_COLOR, icon="card")
+        card.add_field(name="Product", value="`group`", inline=True)
+        card.add_field(name="Valid For", value="Lifetime", inline=True)
+        card.add_field(name="Group Member Invoice ID", value=f"```\n{invoice_id}\n```", inline=False)
+        card.set_footer(text="Keep this Invoice ID to yourself.")
+        await user_obj.send(view=card.view(), allowed_mentions=ui_v2.NO_PINGS)
+        return True
+    except discord.Forbidden:
+        return False
+    except Exception as ex:
+        log.warning("Group member DM failed for %s: %s", member_id, ex)
+        return False
+
+
+async def _group_member_ticket_note(member_id: int, invoice_id: str, dm_sent: bool) -> bool:
+    """Tell the member in their own open ticket here (only they and staff see it). The invoice goes in only
+    when the DM couldn't be sent."""
+    row = DB.execute("SELECT channel_id FROM tickets WHERE discord_id=? AND status='open' AND bot_source='void' "
+                     "ORDER BY opened_at DESC LIMIT 1", (str(member_id),)).fetchone()
+    channel = bot.get_channel(int(row["channel_id"])) if row else None
+    if channel is None:
+        return False
+    text = ("You've been added to the **Group**. Your own Invoice ID was sent to you by DM: use it to verify in the "
+            "customer Discord, then open a **First Time Setup** ticket there." if dm_sent else
+            f"You've been added to the **Group**. Your DMs are closed, so here's your own Invoice ID:\n"
+            f"**Group Member Invoice ID**\n```\n{invoice_id}\n```Use it to verify in the customer Discord, then open a **First Time Setup** ticket there.")
+    try:
+        await channel.send(view=Card("Added to the Group", text, color=BRAND_COLOR, icon="card").view(),
+                           allowed_mentions=ui_v2.NO_PINGS)
+        return True
+    except Exception as ex:
+        log.warning("Group member ticket note failed in %s: %s", row["channel_id"], ex)
+        return False
+
+
+async def _group_notify_loop():
+    """Members added on the key website (2026-12-16): send each one their invoice, once."""
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        try:
+            rows = DB.execute("SELECT * FROM group_members WHERE notified_at IS NULL AND removed_at IS NULL").fetchall()
+            for r in rows:
+                member_id = int(r["discord_id"])
+                dm_sent = await _group_member_dm(member_id, r["invoice_id"])
+                in_ticket = await _group_member_ticket_note(member_id, r["invoice_id"], dm_sent)
+                result = "+".join(x for x, on in (("dm", dm_sent), ("ticket", in_ticket)) if on) or "none"
+                DB.execute("UPDATE group_members SET notified_at=?, notify_result=? WHERE id=?", (now_iso(), result, r["id"]))
+                DB.commit()
+                log.info("Group member invoice delivered member=%s invoice=%s via %s", member_id, r["invoice_id"], result)
+        except Exception as ex:
+            log.warning("Group member delivery loop: %s", ex)
+        await asyncio.sleep(15)
+
+_group_task: Optional[asyncio.Task] = None
+
+
+# /groupmember was removed (2026-12-16): group members are added on the key website (Licenses > Group > Add member).
+
+
+@tree.command(name="closealltickets", description="Close all open tickets (or a specific category)", guild=_guild_obj())
+@app_commands.describe(category="Which tickets to close (default: all)", lock="Also lock new tickets after closing")
+@app_commands.choices(category=_CLOSE_CATEGORY_CHOICES)
+async def cmd_closealltickets(
+    interaction: discord.Interaction,
+    category: app_commands.Choice[str] = None,
+    lock: bool = False,
+):
+    global _tickets_locked
+    if not _is_owner(interaction):
+        await interaction.response.send_message("Only owners can use this.", ephemeral=True)
+        return
+
+    cat_filter = category.value if category else "all"
+    await interaction.response.defer(ephemeral=True)
+
+    if cat_filter == "all":
+        rows = DB.execute(
+            "SELECT channel_id FROM tickets WHERE guild_id=? AND status='open' AND bot_source='void'",
+            (str(interaction.guild.id),),
+        ).fetchall()
+    else:
+        rows = DB.execute(
+            "SELECT channel_id FROM tickets WHERE guild_id=? AND status='open' AND bot_source='void' AND category=?",
+            (str(interaction.guild.id), cat_filter),
+        ).fetchall()
+
+    if not rows:
+        label = category.name if category else "open tickets"
+        await interaction.followup.send(f"No {label.lower()} to close.", ephemeral=True)
+        return
+
+    closed, failed = 0, 0
+    for row in rows:
+        ch = interaction.guild.get_channel(int(row["channel_id"]))
+        DB.execute(
+            "UPDATE tickets SET status='closed', closed_at=?, closed_by=? WHERE channel_id=? AND status='open'",
+            (now_iso(), str(interaction.user.id), row["channel_id"]),
+        )
+        if ch:
+            try:
+                await ch.delete(reason=f"Bulk close by {interaction.user} ({interaction.user.id})")
+                closed += 1
+            except discord.HTTPException as ex:
+                log.warning("[closeall] couldn't delete %s: %s", row["channel_id"], ex)
+                failed += 1
+        else:
+            closed += 1  # already gone, DB already updated
+        await asyncio.sleep(0.5)   # avoid channel-delete rate limit
+    DB.commit()
+
+    if lock:
+        _tickets_locked = True
+        _setting_set("tickets_locked", "1")
+
+    label = category.name if category else "All tickets"
+    parts = [f"{ui_v2.icon('check')} **{label} closed.** {closed} channel(s) deleted."]
+    if failed:
+        parts.append(f"{failed} couldn't be deleted (check my permissions).")
+    if lock:
+        parts.append("New tickets are now locked — run `/unlocktickets` to re-enable.")
+    await interaction.followup.send(" ".join(parts), ephemeral=True)
+    log.info("[closeall] %s by %s — cat=%s closed=%s failed=%s lock=%s",
+             label, interaction.user.id, cat_filter, closed, failed, lock)
+
 
 @tree.command(name="tickets", description="Post the ticket panel", guild=_guild_obj())
 async def cmd_tickets(interaction: discord.Interaction):
@@ -1672,6 +3271,7 @@ async def cmd_tickets(interaction: discord.Interaction):
 @app_commands.choices(product=[
     app_commands.Choice(name="Public Bypass",  value="public"),
     app_commands.Choice(name="Private Bypass", value="private"),
+    app_commands.Choice(name="Group Bypass", value="group"),
 ])
 async def cmd_product(interaction: discord.Interaction, product: str):
     if not _is_staff(interaction):
@@ -1708,6 +3308,59 @@ async def cmd_verify(interaction: discord.Interaction):
     await interaction.followup.send("Verification panel posted.", ephemeral=True)
 
 
+@tree.command(name="store", description="Post the store card (website, how to buy, switch discount)", guild=_guild_obj())
+@app_commands.describe(
+    banner="Top banner picture or GIF (saved, so you only upload it once)",
+    offer_banner="Banner above the switch discount (saved too)",
+    ping="Role to ping above the card",
+)
+async def cmd_store(interaction: discord.Interaction, banner: Optional[discord.Attachment] = None,
+                    offer_banner: Optional[discord.Attachment] = None, ping: Optional[discord.Role] = None):
+    if not _is_staff(interaction):
+        await interaction.response.send_message("No permission.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    for slot, att in (("store", banner), ("offer", offer_banner)):
+        if att is not None:
+            problem = await _save_banner(slot, att)
+            if problem:
+                await interaction.followup.send(problem, ephemeral=True)
+                return
+    ping_id = 0
+    if ping is not None and not ping.is_default():
+        ping_id = ping.id
+    # Already posted in this channel: update that card in place (no ping), so adding banners doesn't make a copy
+    old = DB.execute("SELECT channel_id, message_id FROM void_panels WHERE key = 'store'").fetchone()
+    if old and int(old["channel_id"]) == interaction.channel.id and not ping_id \
+            and await _edit_store(int(old["channel_id"]), int(old["message_id"])):
+        done = "Store card updated."
+    else:
+        msg_id = await _post_store(interaction.channel, ping_id)
+        if not msg_id:
+            await interaction.followup.send("Couldn't post the store card (see the bot log).", ephemeral=True)
+            return
+        _save_panel("store", interaction.channel.id, msg_id)
+        done = "Store card posted."
+    media, _ = _store_banners()
+    missing = [name for slot, name in (("store", "banner"), ("offer", "offer_banner")) if not media.get(slot)]
+    note = (f"\n-# No {' or '.join(missing)} yet: run `/store` again with the picture attached to add it."
+            if missing else "")
+    await interaction.followup.send(done + note, ephemeral=True)
+
+
+@tree.command(name="tos", description="Post the Terms of Service card", guild=_guild_obj())
+async def cmd_tos(interaction: discord.Interaction):
+    if not _is_staff(interaction):
+        await interaction.response.send_message("No permission.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    msg_id = await _post_channel_v2(interaction.channel, _tos_panel_payload())
+    if msg_id:
+        _save_panel("tos", interaction.channel.id, msg_id)
+    await interaction.followup.send("Terms of Service posted." if msg_id else
+                                    "Couldn't post the Terms of Service (see the bot log).", ephemeral=True)
+
+
 @tree.command(name="refresh", description="Sync emojis and update all posted panels in-place", guild=_guild_obj())
 async def cmd_refresh(interaction: discord.Interaction):
     if not _is_staff(interaction):
@@ -1723,11 +3376,17 @@ async def cmd_refresh(interaction: discord.Interaction):
         "tickets":          _ticket_panel_payload,
         "payment":          _payment_panel_payload,
         "verify":           _verify_panel_payload,
+        "tos":              _tos_panel_payload,
+        "website":          _website_panel_payload,
         **{f"product_{pid}": (lambda pid=pid: _product_panel_payload(pid)) for pid in PRODUCTS},
     }
     panels = _get_panels()
     updated, failed = 0, 0
     for row in panels:
+        if row["key"] == "store":   # sends its banner files along again
+            ok = await _edit_store(int(row["channel_id"]), int(row["message_id"]))
+            updated, failed = (updated + 1, failed) if ok else (updated, failed + 1)
+            continue
         fn = panel_map.get(row["key"])
         if not fn:
             continue
@@ -1769,6 +3428,284 @@ async def cmd_setup(interaction: discord.Interaction):
     if created:
         msg += f" Created: {', '.join('#' + c for c in created)}."
     await interaction.followup.send(msg, ephemeral=True)
+
+# ─── /roleall: give one role to every member (2026-12-12) ─────────────────────
+# Admins only (admin role, an owner role, the server owner or Administrator), after a Confirm button. Members are
+# listed over REST, so the bot's gateway intents stay as they are; Discord only answers that call when
+# "Server Members Intent" is on for this bot (Developer Portal > Bot > Privileged Gateway Intents).
+# Discord limits how fast roles can be given, so a big server takes a while: progress is posted in the channel
+# the command was used in, since the command's own reply can't be edited after 15 minutes.
+
+_roleall_task: Optional[asyncio.Task] = None   # one run at a time
+
+
+def _is_admin(interaction: discord.Interaction) -> bool:
+    """Admin role, an owner role (VOID_OWNER_ROLE_IDS), the server owner, or Administrator permission."""
+    user = interaction.user
+    if interaction.guild is not None and interaction.guild.owner_id == user.id:
+        return True
+    perms = getattr(user, "guild_permissions", None)
+    if perms is not None and perms.administrator:
+        return True
+    ids = ({CONFIG.get("admin_role_id", 0)} | set(CONFIG.get("owner_role_ids") or ())) - {0}
+    return any(r.id in ids for r in getattr(user, "roles", []))
+
+
+def _roleall_problem(interaction: discord.Interaction, role: Optional[discord.Role]) -> Optional[str]:
+    """Why this role can't be given to everyone by this person, or None if it can."""
+    guild, user = interaction.guild, interaction.user
+    if role is None:
+        return "That role doesn't exist any more."
+    if role.is_default():
+        return "Everyone already has @everyone."
+    if role.managed:
+        return f"{role.mention} belongs to a bot or integration, so it can't be given by hand."
+    me = guild.me
+    if me is not None:
+        if not me.guild_permissions.manage_roles:
+            return "I need the **Manage Roles** permission."
+        if role >= me.top_role:
+            return f"{role.mention} is at or above my highest role. Move my role above it in Server Settings > Roles."
+    if guild.owner_id != user.id and role >= getattr(user, "top_role", role):
+        return f"{role.mention} is at or above your highest role, so you can't give it out."
+    return None
+
+
+def _roleall_card(role: discord.Role, by: discord.abc.User, done: bool, counts: dict, started: datetime,
+                  note: str = "") -> Card:
+    secs = int((discord.utils.utcnow() - started).total_seconds())
+    took = f"{secs // 60}m {secs % 60}s" if secs >= 60 else f"{secs}s"
+    if not done:
+        card = ui_v2.info_card(f"Giving {role.name} to everyone", f"{role.mention}, started by {by.mention}")
+    elif note:
+        card = ui_v2.warn_card(f"Stopped giving {role.name}", f"{role.mention}, started by {by.mention}")
+    else:
+        card = ui_v2.ok_card(f"Gave {role.name} to everyone", f"{role.mention}, started by {by.mention}")
+    if counts["todo"] or counts["had"] or not done:   # nothing to count when the member list never came
+        card.add_field(name="Given", value=f"{counts['given']:,} / {counts['todo']:,}", inline=True)
+        card.add_field(name="Already had it", value=f"{counts['had']:,}", inline=True)
+    if counts["bots"]:
+        card.add_field(name="Bots skipped", value=f"{counts['bots']:,}", inline=True)
+    if counts["gone"]:
+        card.add_field(name="Left the server", value=f"{counts['gone']:,}", inline=True)
+    if counts["failed"]:
+        card.add_field(name="Failed", value=f"{counts['failed']:,}", inline=True)
+    if note:
+        card.add_text(note)
+    card.set_footer(text=("Took " if done else "Running for ") + took)
+    return card
+
+
+async def _roleall_run(interaction: discord.Interaction, role: discord.Role, include_bots: bool) -> None:
+    guild, by, channel = interaction.guild, interaction.user, interaction.channel
+    started = discord.utils.utcnow()
+    counts = {"todo": 0, "given": 0, "had": 0, "bots": 0, "gone": 0, "failed": 0}
+    progress: Optional[discord.Message] = None
+    in_channel = True
+
+    async def show(done: bool, note: str = "") -> None:
+        # A message in the channel; if I can't post there, the command's own (private) reply, while it can still be edited
+        nonlocal progress, in_channel
+        view = ui_v2.layout(_roleall_card(role, by, done, counts, started, note))
+        if in_channel:
+            try:
+                if progress is None:
+                    progress = await channel.send(view=view, allowed_mentions=ui_v2.NO_PINGS)
+                else:
+                    await progress.edit(view=view, allowed_mentions=ui_v2.NO_PINGS)
+                return
+            except discord.HTTPException as ex:
+                log.warning("[roleall] can't post progress in #%s: %s", getattr(channel, "name", "?"), ex)
+                in_channel = False
+        try:
+            await interaction.edit_original_response(view=view, allowed_mentions=ui_v2.NO_PINGS)
+        except discord.HTTPException:
+            pass
+
+    log.info("[roleall] %s (%s) started: role=%s (%s) bots=%s", by, by.id, role.name, role.id, include_bots)
+    try:
+        # Everyone in the server, 1000 at a time
+        members, after = [], None
+        while True:
+            page = await bot.http.get_members(guild.id, 1000, after)
+            members.extend(page)
+            if len(page) < 1000:
+                break
+            after = page[-1]["user"]["id"]
+    except discord.Forbidden:
+        await show(True, f"{ui_v2.icon('error')}Discord won't give me the member list. Turn on **Server Members Intent** "
+                         "for this bot: Developer Portal > your app > Bot > Privileged Gateway Intents. Nobody was given the role.")
+        return
+    except discord.HTTPException as ex:
+        log.warning("[roleall] member list failed: %s", ex)
+        await show(True, f"{ui_v2.icon('error')}Couldn't get the member list: `{(ex.text or str(ex))[:200]}`. Nobody was given the role.")
+        return
+
+    todo = []
+    for m in members:
+        if str(role.id) in m.get("roles", []):
+            counts["had"] += 1
+        elif m["user"].get("bot") and not include_bots:
+            counts["bots"] += 1
+        else:
+            todo.append(int(m["user"]["id"]))
+    counts["todo"] = len(todo)
+    await show(False)
+
+    reason = f"/roleall by {by} ({by.id})"
+    last_shown = discord.utils.utcnow()
+    note = ""
+    BATCH = 10          # members per burst
+    BATCH_SLEEP = 1.0   # seconds between bursts — stays well under Discord's rate limit
+    for i, uid in enumerate(todo):
+        try:
+            await bot.http.add_role(guild.id, uid, role.id, reason=reason)
+            counts["given"] += 1
+        except discord.NotFound:
+            counts["gone"] += 1
+        except discord.Forbidden:
+            note = (f"{ui_v2.icon('error')}Discord stopped letting me give {role.mention}. Check I still have "
+                    "**Manage Roles** and that my role is above it, then run `/roleall` again: it skips people who already have it.")
+            break
+        except discord.HTTPException as ex:
+            if getattr(ex, "status", 0) == 429:
+                retry = float((ex.response.headers if hasattr(ex, "response") and ex.response else {}).get("Retry-After", 5))
+                log.warning("[roleall] rate limited, sleeping %.1fs", retry)
+                await asyncio.sleep(retry)
+                # retry once after the cooldown
+                try:
+                    await bot.http.add_role(guild.id, uid, role.id, reason=reason)
+                    counts["given"] += 1
+                except Exception:
+                    counts["failed"] += 1
+            else:
+                counts["failed"] += 1
+                log.warning("[roleall] couldn't give %s to %s: %s", role.id, uid, ex)
+        # pause between batches
+        if (i + 1) % BATCH == 0:
+            await asyncio.sleep(BATCH_SLEEP)
+        if (discord.utils.utcnow() - last_shown).total_seconds() >= 15:
+            last_shown = discord.utils.utcnow()
+            await show(False)
+
+    await show(True, note)
+    log.info("[roleall] finished: role=%s given=%s had=%s bots=%s gone=%s failed=%s stopped=%s", role.id,
+             counts["given"], counts["had"], counts["bots"], counts["gone"], counts["failed"], bool(note))
+
+
+async def _roleall_guarded(interaction: discord.Interaction, role: discord.Role, include_bots: bool) -> None:
+    try:
+        await _roleall_run(interaction, role, include_bots)
+    except Exception:
+        log.exception("[roleall] crashed")
+
+
+class _RoleAllConfirm(discord.ui.ActionRow):
+    def __init__(self, role: discord.Role, include_bots: bool):
+        super().__init__()
+        self.role_id = role.id
+        self.include_bots = include_bots
+
+    @discord.ui.button(label="Give it to everyone", style=discord.ButtonStyle.danger)
+    async def go(self, interaction: discord.Interaction, button: discord.ui.Button):
+        global _roleall_task
+        role = interaction.guild.get_role(self.role_id)
+        problem = _roleall_problem(interaction, role)
+        if problem is None and _roleall_task is not None and not _roleall_task.done():
+            problem = "A `/roleall` is already running. Wait for it to finish."
+        if problem:
+            await interaction.response.edit_message(view=ui_v2.layout(ui_v2.err_card("Can't Do That", problem)),
+                                                    allowed_mentions=ui_v2.NO_PINGS)
+            return
+        await interaction.response.edit_message(
+            view=ui_v2.layout(ui_v2.ok_card("Started", f"Giving {role.mention} to everyone. Progress is posted in this channel.")),
+            allowed_mentions=ui_v2.NO_PINGS)
+        _roleall_task = asyncio.create_task(_roleall_guarded(interaction, role, self.include_bots))
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(view=ui_v2.layout(ui_v2.info_card("Cancelled", "Nobody was given the role.")),
+                                                allowed_mentions=ui_v2.NO_PINGS)
+
+
+@tree.command(name="roleall", description="Give a role to every member of the server", guild=_guild_obj())
+@app_commands.describe(role="The role to give everyone", include_bots="Give it to bots too (default: no)")
+async def cmd_roleall(interaction: discord.Interaction, role: discord.Role, include_bots: bool = False):
+    if interaction.guild is None:
+        await interaction.response.send_message("Use this in the server.", ephemeral=True)
+        return
+    if not _is_admin(interaction):
+        await interaction.response.send_message("No permission. Admins only.", ephemeral=True)
+        return
+    problem = _roleall_problem(interaction, role)
+    if problem is None and _roleall_task is not None and not _roleall_task.done():
+        problem = "A `/roleall` is already running. Wait for it to finish."
+    if problem:
+        await ui_v2.reply(interaction, ui_v2.err_card("Can't Do That", problem))
+        return
+    card = ui_v2.warn_card(f"Give {role.name} to everyone?",
+                           f"This gives {role.mention} to every member who doesn't have it yet "
+                           f"(about {interaction.guild.member_count or 0:,} members, "
+                           f"{'bots included' if include_bots else 'bots skipped'}).")
+    p = role.permissions
+    if p.administrator or p.manage_guild or p.manage_roles or p.manage_channels or p.ban_members or p.kick_members:
+        card.add_text(f"{ui_v2.icon('warn')}**This role has moderator or admin permissions.** Everyone who gets it can use them.")
+    card.add_text("Discord limits how fast roles can be given, so a big server can take a while. "
+                  "Progress is posted in this channel.")
+    await interaction.response.send_message(view=ui_v2.layout(card, _RoleAllConfirm(role, include_bots), timeout=120),
+                                            ephemeral=True, allowed_mentions=ui_v2.NO_PINGS)
+
+# ─── /adduser: let someone into a ticket (2026-12-13) ─────────────────────────
+# Used inside an open ticket, by the people who can press Claim (_is_ticket_staff). Gives that member the same access
+# as the person who opened the ticket, and says so in the ticket with a ping, so they can find it.
+
+@tree.command(name="adduser", description="Add a member to this ticket (staff)", guild=_guild_obj())
+@app_commands.describe(member="Who to add to this ticket")
+async def cmd_adduser(interaction: discord.Interaction, member: discord.Member):
+    if not _is_ticket_staff(interaction):
+        await ui_v2.reply(interaction, ui_v2.err_card("No Permission", "Staff only."))
+        return
+    ticket = DB.execute("SELECT ticket_num FROM tickets WHERE channel_id=? AND status='open'",
+                        (str(interaction.channel_id),)).fetchone() if DB is not None else None
+    if ticket is None:
+        await ui_v2.reply(interaction, ui_v2.err_card("Not a Ticket", "Use this inside an open ticket."))
+        return
+    channel = interaction.channel
+    if channel.permissions_for(member).read_messages:
+        await ui_v2.reply(interaction, ui_v2.info_card("Already In", f"{member.mention} can already see this ticket."))
+        return
+    try:
+        await channel.set_permissions(
+            member, read_messages=True, send_messages=True, read_message_history=True, attach_files=True,
+            embed_links=True, reason=f"Added to ticket by {interaction.user} ({interaction.user.id})")
+    except discord.HTTPException as ex:
+        log.warning("[adduser] couldn't add %s to %s: %s", member.id, channel.id, ex)
+        await ui_v2.reply(interaction, ui_v2.err_card("Couldn't Add", "I can't change this ticket's permissions."))
+        return
+    log.info("[adduser] %s (%s) added %s (%s) to ticket %s (#%s)", interaction.user, interaction.user.id,
+             member, member.id, ticket["ticket_num"], getattr(channel, "name", channel.id))
+    await interaction.response.send_message(
+        view=ui_v2.layout(ui_v2.ok_card("User Added", f"{member.mention} was added to this ticket by "
+                                                      f"{interaction.user.mention}.")),
+        allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member]))
+
+# /antiraid (anti_raid.py): join-flood raid mode, new-account kicks and spam timeouts. Added 2026-12-12.
+import anti_raid  # noqa: E402
+_anti_raid = anti_raid.setup(bot, tree, guild=_guild_obj(), config=CONFIG, is_staff=_is_staff, is_admin=_is_admin,
+                             db_path=os.path.join(os.path.dirname(os.path.abspath(CONFIG["db_path"])), "antiraid.db"))
+
+# /logs (server_logs.py): message, member, moderation, server and voice logs. Added 2026-12-12.
+# During raid mode, joins and leaves aren't logged one by one (anti-raid posts a summary).
+import server_logs  # noqa: E402
+server_logs.setup(bot, tree, guild=_guild_obj(), config=CONFIG, is_staff=_is_staff, is_admin=_is_admin,
+                  db_path=os.path.join(os.path.dirname(os.path.abspath(CONFIG["db_path"])), "serverlogs.db"),
+                  raid_active=_anti_raid.raid_active)
+
+# /honeypot (honeypot.py): a trap channel. Whoever posts in it gets a DM and is kicked. Added 2026-12-13.
+import honeypot  # noqa: E402
+honeypot.setup(bot, tree, guild=_guild_obj(), config=CONFIG, is_staff=_is_staff, is_admin=_is_admin,
+               db_path=os.path.join(os.path.dirname(os.path.abspath(CONFIG["db_path"])), "honeypot.db"),
+               ticket_channel_id=_ticket_channel_id)
 
 # ─── HEALTH CHECK ─────────────────────────────────────────────────────────────
 
@@ -1820,7 +3757,9 @@ def _webhook_post_sync(url: str, payload: dict) -> None:
         import urllib.request as _ur
         data = json.dumps(payload).encode()
         req  = _ur.Request(ui_v2.with_components(url), data=data,
-                           headers={"Content-Type": "application/json"}, method="POST")
+                           # Discord refuses (403) the default Python-urllib user agent
+                           headers={"Content-Type": "application/json", "User-Agent": "VoidBot (cheat logs)"},
+                           method="POST")
         with _ur.urlopen(req, timeout=4):
             pass
     except Exception as exc:

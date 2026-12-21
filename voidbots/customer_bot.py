@@ -14,6 +14,7 @@ import aiohttp
 import json
 import os
 import re
+import time
 import io
 import hmac
 from datetime import datetime, timezone
@@ -22,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import threading
 
 import ui_v2
+import ticket_reviews   # ticket ratings, posted in the main server (2026-12-20)
 from ui_v2 import Card, icon
 import captcha_gate   # picture captcha before the Invoice ID (2026-12-11)
 
@@ -516,6 +518,11 @@ async def _post_channel_v2(channel: discord.TextChannel, payload: dict) -> None:
         "Authorization": f"Bot {CONFIG['token']}",
         "Content-Type": "application/json",
     }
+    files = panel_banners.files_in(payload)
+    if files:   # a header banner goes up with the message
+        if await panel_banners.send("POST", url, CONFIG["token"], payload, files) is None:
+            raise RuntimeError("Discord API refused the panel (see the log)")
+        return
     async with aiohttp.ClientSession() as session:
         async with session.post(url, json=payload, headers=headers) as resp:
             if resp.status not in (200, 201):
@@ -524,8 +531,17 @@ async def _post_channel_v2(channel: discord.TextChannel, payload: dict) -> None:
                 raise RuntimeError(f"Discord API {resp.status}")
 
 
-def _v2_banner() -> list:
-    """Return a MediaGallery banner if LOGO_URL is configured, otherwise empty."""
+# Per-panel header banners (2026-12-12): a picture named customer_<panel> in the banner folder goes on top of
+# that panel. The folder is BANNER_DIR from customer.env, else "banners" next to the database.
+import panel_banners  # noqa: E402
+panel_banners.setup(os.path.dirname(os.path.abspath(CONFIG["db_path"])))
+
+
+def _v2_banner(key: str = "") -> list:
+    """The panel's own header banner if it has one, else LOGO_URL, else nothing."""
+    banner = panel_banners.gallery(f"customer_{key}") if key else []
+    if banner:
+        return banner
     url = CONFIG.get("logo_url")
     if not url:
         return []
@@ -572,9 +588,9 @@ def _v2_container(body: list, accent: int = 0x2b2d31) -> dict:
 
 def _ticket_panel_payload() -> dict:
     body: list = []
-    body.extend(_v2_banner())
+    body.extend(_v2_banner("tickets"))
     body.append({"type": 10, "content": (
-        f"# {icon('ticket')}Support\n"
+        ("" if panel_banners.has("customer_tickets") else f"# {icon('ticket')}Support\n") +   # the banner has the title
         "Pick a category below and we'll open a **private channel** just for you and the team.\n\n"
         "-# Only you and our staff can see your ticket channel."
     )})
@@ -607,9 +623,9 @@ def _verify_panel_payload() -> dict:
     verify_pfx = icon("verify")
     bullet     = icon("dot") or "• "
     body: list = []
-    body.extend(_v2_banner())
+    body.extend(_v2_banner("verify"))
     body.append({"type": 10, "content": (
-        f"# {lock_pfx}Verification\n"
+        ("" if panel_banners.has("customer_verify") else f"# {lock_pfx}Verification\n") +
         "Enter your **Invoice ID** below to verify your purchase and unlock your access.\n\n"
         "-# Your Invoice ID was provided by staff after your order was confirmed."
     )})
@@ -638,9 +654,9 @@ def _hwid_panel_payload() -> dict:
     warn_pfx = icon("warn")
     bullet   = icon("dot") or "• "
     body: list = []
-    body.extend(_v2_banner())
+    body.extend(_v2_banner("hwid"))
     body.append({"type": 10, "content": (
-        f"## {gear_pfx}HWID Reset\n"
+        ("" if panel_banners.has("customer_hwid") else f"## {gear_pfx}HWID Reset\n") +
         "Changed hardware or reinstalled Windows? Reset your hardware ID here."
     )})
     body.append({"type": 14})
@@ -670,9 +686,9 @@ def _rules_panel_payload() -> dict:
     lock_pfx   = icon("lock")
 
     body: list = []
-    body.extend(_v2_banner())
+    body.extend(_v2_banner("rules"))
     body.append({"type": 10, "content": (
-        f"# {rules_pfx}Server Rules\n"
+        ("" if panel_banners.has("customer_rules") else f"# {rules_pfx}Server Rules\n") +
         "-# By using this server and our software you agree to all rules below. "
         "Violations may result in key termination or permanent blacklisting."
     )})
@@ -763,13 +779,13 @@ def _setup_info_payload(ticket_ref: str, alerts_ref: str) -> dict:
     bullet     = icon("dot") or "• "
 
     body: list = []
-    body.extend(_v2_banner())
+    body.extend(_v2_banner("setup"))
 
     pings_role_id = CONFIG.get("setup_pings_role_id")
     role_ref = f"<@&{pings_role_id}>" if pings_role_id else "@Setup Pings"
 
     body.append({"type": 10, "content": (
-        f"# {gear_pfx}Awaiting Setup?\n"
+        ("" if panel_banners.has("customer_setup") else f"# {gear_pfx}Awaiting Setup?\n") +
         "Complete every step below, then wait for the Setup Team."
     )})
     body.append({"type": 14})
@@ -820,6 +836,17 @@ def _setup_info_payload(ticket_ref: str, alerts_ref: str) -> dict:
 # Categories are created on demand when the first ticket of that type is opened,
 # and deleted automatically when the last ticket in them is closed.
 
+async def _move_category_to_bottom(guild: discord.Guild, category: discord.CategoryChannel) -> None:
+    """Keep a category below every other one (the Re-Setup category, 2026-12-15)."""
+    cats = sorted(guild.categories, key=lambda c: (c.position, c.id))
+    if not cats or cats[-1].id == category.id:
+        return
+    try:
+        await category.edit(position=len(cats) - 1, reason="Re-Setup tickets stay at the bottom")
+    except discord.HTTPException as exc:
+        log.warning("Could not move %s to the bottom: %s", category.name, exc)
+
+
 async def _get_or_create_ticket_category(guild: discord.Guild, cat_id: str) -> discord.CategoryChannel | None:
     """
     Return the Discord category for the given ticket type.
@@ -832,7 +859,7 @@ async def _get_or_create_ticket_category(guild: discord.Guild, cat_id: str) -> d
       3. guild.fetch_channels() REST call - catches categories the bot
          can't see in its local cache (missing VIEW_CHANNEL overwrite)
     """
-    cat        = TICKET_CATEGORIES[cat_id]
+    cat        = _category_def(cat_id)
     config_key = cat["config_key"]
     cat_name   = cat["cat_name"]  # Discord-safe name (no slashes)
 
@@ -917,14 +944,27 @@ async def _get_or_create_ticket_category(guild: discord.Guild, cat_id: str) -> d
         return None
 
 
+# Re-setup tickets have their own category at the bottom of the server (2026-12-15). It is not a panel option:
+# a ticket becomes a re-setup from the Re-Setup button or the opener's Re-Setup role.
+RESETUP_CATEGORY = {"label": "Re-Setup", "cat_name": "Re-Setup", "channel_prefix": "resetup", "config_key": "ticket_cat_resetup"}
+
+
+def _category_def(cat_id: str) -> dict:
+    return RESETUP_CATEGORY if cat_id == "resetup" else TICKET_CATEGORIES[cat_id]
+
+
 def _cat_id_for_channel(channel: discord.TextChannel) -> str | None:
     """Find which TICKET_CATEGORIES key a ticket channel belongs to, via topic or name prefix."""
     if channel.topic and " | " in channel.topic:
         label = channel.topic.split(" | ")[0].strip()
+        if label == RESETUP_CATEGORY["label"]:
+            return "resetup"
         for cid, cat in TICKET_CATEGORIES.items():
             if cat["label"] == label:
                 return cid
     # Fallback: match the channel name prefix
+    if channel.name.startswith(RESETUP_CATEGORY["channel_prefix"] + "-"):
+        return "resetup"
     for cid, cat in TICKET_CATEGORIES.items():
         if channel.name.startswith(cat["channel_prefix"] + "-"):
             return cid
@@ -933,7 +973,9 @@ def _cat_id_for_channel(channel: discord.TextChannel) -> str | None:
 
 async def _cleanup_empty_category(guild: discord.Guild, cat_id: str) -> None:
     """Delete the ticket category for cat_id if it has no channels left."""
-    config_key = TICKET_CATEGORIES[cat_id]["config_key"]
+    if _category_def(cat_id).get("keep"):
+        return                                   # a category of the server's own (Setups): never deleted
+    config_key = _category_def(cat_id)["config_key"]
     cat_ch = guild.get_channel(CONFIG.get(config_key) or 0)
     if not cat_ch:
         return
@@ -951,7 +993,9 @@ async def _cleanup_empty_category(guild: discord.Guild, cat_id: str) -> None:
 
 TICKET_CATEGORIES = {
     "purchase":   {"label": "Purchase / Renewal", "cat_name": "Purchase-Renewal", "channel_prefix": "purchase",    "emoji_key": "crown",   "desc": "Purchase or renew a product",          "config_key": "ticket_cat_purchase"},
-    "setup":      {"label": "Setup",              "cat_name": "Setup",            "channel_prefix": "setup",       "emoji_key": "file",    "desc": "First time setup assistance",      "config_key": "ticket_cat_setup"},
+    # Setup tickets: their own "Setup" category, made at the bottom and removed when empty, like the others (2026-12-15)
+    # Setup tickets are "First Time Setup" (renamed 2026-12-15); older "Setup | ..." tickets still match by their setup- name
+    "setup":      {"label": "First Time Setup",   "cat_name": "First Time Setup", "channel_prefix": "setup",       "emoji_key": "file",    "desc": "First time setup assistance",      "config_key": "ticket_cat_setup"},
     "hwid_reset": {"label": "FAC Resetting",      "cat_name": "FAC-Resetting",    "channel_prefix": "fac-reset",   "emoji_key": "key",     "desc": "Open a ticket to get authorised to FAC", "config_key": "ticket_cat_hwid_reset"},
     "support":    {"label": "Support",            "cat_name": "Support",          "channel_prefix": "support",     "emoji_key": "ticket",  "desc": "Product support or general enquiries", "config_key": "ticket_cat_support"},
     "management": {"label": "Management",         "cat_name": "Management",       "channel_prefix": "management",  "emoji_key": "shield",  "desc": "Account or management requests",       "config_key": "ticket_cat_management"},
@@ -1361,7 +1405,7 @@ class AddUserModal(discord.ui.Modal, title="Add User to Ticket"):
         await _reply_v2(
             interaction,
             Card(
-                description=f"**{member.mention}** (`{member.name}`) has been added to this ticket.",
+                description=f"{member.mention} (`{member.name}`) **was added to this ticket** by {interaction.user.mention}.",
                 color=ui_v2.OK_COLOR,
                 icon="user",
             ),
@@ -1402,13 +1446,433 @@ class TicketPanelView(discord.ui.View):
         return callback
 
     async def _resetup_callback(self, interaction: discord.Interaction):
-        """Re-Setup ticket - validates invoice like setup, creates a setup ticket."""
-        await interaction.response.send_modal(SetupInvoiceModal())
+        """Re-Setup ticket - validates invoice like setup, opens a setup ticket marked Re-Setup."""
+        await interaction.response.send_modal(SetupInvoiceModal(resetup=True))
+
+
+# ─── TICKET CARDS (redone 2026-12-15) ─────────────────────────────────────────
+# Every ticket in the customer Discord opens with the same kind of card: a header with the ticket type, number
+# and the opener's picture, a short list of details, what happens next, and the buttons. Setup and re-setup
+# tickets have Confirm Setup and Ping Setup Team; FAC Resetting tickets have Ping Management, and management
+# authorise FAC with or without a re-setup payment (each gives its own role).
+
+BUILD_ROLE_NAMES = {"private": ("Private",), "public": ("Public",), "group": ("Group Bypass", "Group")}
+BUILD_LABELS = {"private": "Private", "public": "Public", "group": "Group Bypass"}
+RESETUP_LABEL = "Re-Setup"                       # tickets.category of a re-setup ticket (its type stays "setup")
+PING_COOLDOWN_S = 10 * 60                        # one team ping per ticket every 10 minutes
+_last_team_ping: dict = {}                       # channel id -> unix time of the last Ping button press
+
+TICKET_LOOK = {   # kind -> (title, icon, accent)
+    "setup":      ("First Time Setup Ticket",   "file",    BRAND_COLOR),
+    "resetup":    ("Re-Setup Ticket",           "refresh", 0xA78BFA),
+    "hwid_reset": ("FAC Resetting Ticket",      "chip",    0xFEE75C),
+    "purchase":   ("Purchase / Renewal Ticket", "crown",   0xF0B232),
+    "support":    ("Support Ticket",            "ticket",  BRAND_COLOR),
+    "management": ("Management Ticket",         "shield",  0x5865F2),
+}
+TICKET_HELP = {   # what the opener should do, for the tickets without their own steps
+    "purchase":   "Tell us which build you want (**Public**, **Private** or **Group Bypass**), how long for, "
+                  "and how you'd like to pay.",
+    "support":    "Describe the problem in one message. Screenshots, error messages and your invoice ID help us "
+                  "answer faster.",
+    "management": "Tell us what you need from management. Add your invoice ID if it's about a purchase.",
+}
+
+
+def _build_label(product) -> str:
+    p = (product or "").strip().lower()
+    return BUILD_LABELS.get(p, p.title() or "Unknown")
+
+
+def _build_role(guild: discord.Guild, product) -> Optional[discord.Role]:
+    """The role for a build, found by name (None when the server has no such role)."""
+    names = BUILD_ROLE_NAMES.get((product or "").strip().lower(), ((product or "").strip(),))
+    for name in names:
+        role = discord.utils.find(lambda r: r.name.lower() == name.lower(), guild.roles) if name else None
+        if role:
+            return role
+    return None
+
+
+def _setup_team_role(guild: discord.Guild) -> Optional[discord.Role]:
+    return discord.utils.find(lambda r: r.name.lower() == "setup team", guild.roles)
+
+
+def _can_confirm_setup(member) -> bool:
+    """Setup Team, Support Team (ADMIN_ROLE_ID), Management or an owner."""
+    ids = {CONFIG["admin_role_id"], CONFIG["management_role_id"]} - {0}
+    roles = getattr(member, "roles", [])
+    return (_is_owner(member) or any(r.id in ids for r in roles)
+            or any(r.name.lower() == "setup team" for r in roles))
+
+
+def _needs_resetup(member) -> tuple:
+    """(re-setup?, payment needed?) from the opener's Reset Up roles."""
+    ids = {r.id for r in getattr(member, "roles", [])}
+    paid = bool(CONFIG["resetup_needed_payment_role_id"]) and CONFIG["resetup_needed_payment_role_id"] in ids
+    free = bool(CONFIG["resetup_needed_role_id"]) and CONFIG["resetup_needed_role_id"] in ids
+    return (paid or free), paid
+
+
+def _btn(label: str, style: int, custom_id: str, emoji: Optional[str] = None, disabled: bool = False) -> dict:
+    b = {"type": 2, "label": label, "style": style, "custom_id": custom_id}
+    em = ui_v2.emoji_obj(emoji) if emoji else None
+    if em:
+        b["emoji"] = em
+    if disabled:
+        b["disabled"] = True
+    return b
+
+
+def _staff_buttons() -> list:
+    return [_btn("Claim", 2, "ticket_claim", "pin"), _btn("Add User", 2, "ticket_add_user", "plus"),
+            _btn("Close Ticket", 4, "ticket_close", "lock")]
+
+
+def _ticket_payload(kind: str, *, member_id: int, member_name: str, avatar_url: str, ticket_num: str,
+                    opened_ts: int, details: list, steps: str, buttons: list, ping_line: str = "",
+                    accent: Optional[int] = None) -> dict:
+    """One ticket card (Components V2): header + picture, details, next steps, buttons."""
+    title, icon_key, colour = TICKET_LOOK.get(kind, TICKET_LOOK["support"])
+    head = f"## {icon(icon_key)}{title}\n-# Ticket #{ticket_num} · opened <t:{opened_ts}:R>"
+    lines = [f"{icon('user')}**Customer** <@{member_id}> · `{member_name}`", *details]
+    body = [
+        {"type": 9, "components": [{"type": 10, "content": head}],
+         "accessory": {"type": 11, "media": {"url": avatar_url}}} if avatar_url else {"type": 10, "content": head},
+        {"type": 14},
+        {"type": 10, "content": "\n".join(lines)},
+        {"type": 14},
+        {"type": 10, "content": steps},
+        {"type": 14},
+        {"type": 1, "components": buttons[:5]},
+    ]
+    payload = _v2_container(body, accent=colour if accent is None else accent)
+    if ping_line:
+        payload["components"].insert(0, {"type": 10, "content": ping_line})
+    return payload
+
+
+def _alt_accounts_payload() -> dict:
+    """Sent under a first-time setup ticket's card: asks for the name and ID of every alt account (added 2026-12-15)."""
+    body = [
+        {"type": 10, "content": (
+            f"## {icon('user')}Discord Accounts\n"
+            "List the **name** and **ID** of your **main** Discord account and every **alt** account you have, one per line:\n"
+            "```\nMain Discord\n* Name - ID\n\nDiscord Alt Accounts\n* Name - ID\n* Name - ID\n```\n"
+            "-# Copy it, fill it in and send it here. No alts? Write **none** under Discord Alt Accounts.")},
+    ]
+    return _v2_container(body, accent=TICKET_LOOK["setup"][2])
+
+
+def _group_kind(product, invoice_id) -> Optional[str]:
+    """For a Group invoice: "owner" or "member" (2026-12-16). None for other builds."""
+    if (product or "").lower() != "group" or not invoice_id:
+        return None
+    try:
+        with get_db() as conn:
+            member = conn.execute("SELECT 1 FROM group_members WHERE UPPER(invoice_id) = ?",
+                                  (str(invoice_id).upper(),)).fetchone()
+        return "member" if member else "owner"
+    except Exception:
+        return "owner"
+
+
+def _group_info(invoice_id) -> Optional[dict]:
+    """For a Group invoice: whose group it is and who's in it (2026-12-16). None when it isn't one."""
+    inv = str(invoice_id or "").upper()
+    try:
+        with get_db() as conn:
+            row = conn.execute("SELECT owner_discord_id, owner_invoice_id FROM group_members "
+                               "WHERE UPPER(invoice_id) = ?", (inv,)).fetchone()
+            if row:                                              # an add-on
+                owner_id, owner_inv, role = str(row[0]), str(row[1]).upper(), "member"
+            else:
+                pay = conn.execute("SELECT discord_id, product FROM payments WHERE UPPER(invoice_id) = ?",
+                                   (inv,)).fetchone()
+                if not pay or str(pay[1] or "").lower() != "group":
+                    return None
+                owner_id, owner_inv, role = str(pay[0]), inv, "owner"
+            addons = conn.execute("SELECT COUNT(*) FROM group_members WHERE UPPER(owner_invoice_id) = ? "
+                                  "AND removed_at IS NULL", (owner_inv,)).fetchone()[0]
+    except Exception:
+        return None
+    user = bot.get_user(int(owner_id)) if owner_id.isdigit() else None
+    return {"role": role, "owner_id": owner_id, "owner_name": user.name if user else "",
+            "owner_invoice": owner_inv, "addons": int(addons)}
+
+
+def _invoice_label(invoice_id) -> str:
+    """ "Group Owner Invoice ID", "Group Member Invoice ID" or "Invoice ID" (2026-12-16)."""
+    try:
+        with get_db() as conn:
+            row = conn.execute("SELECT product FROM payments WHERE UPPER(invoice_id) = ?",
+                               (str(invoice_id).upper(),)).fetchone()
+    except Exception:
+        row = None
+    kind = _group_kind(row[0] if row else None, invoice_id)
+    return {"owner": "Group Owner Invoice ID", "member": "Group Member Invoice ID"}.get(kind, "Invoice ID")
+
+
+def _setup_ticket_payload(*, member_id: int, member_name: str, avatar_url: str, product, invoice_id,
+                          expires_at, fac_authorised: bool, ticket_num: str, opened_ts: int,
+                          ping_line: str = "", role_name: Optional[str] = None, resetup: bool = False,
+                          payment_needed: bool = False, confirmed_by: Optional[int] = None,
+                          confirmed_ts: Optional[int] = None, group_owner: bool = False) -> dict:
+    """Setup / re-setup ticket card. With confirmed_by it shows the confirmed state."""
+    build = _build_label(product)
+    role_name = role_name or build
+    kind = _group_kind(product, invoice_id)
+    inv_label = {"owner": "Group Owner Invoice", "member": "Group Member Invoice"}.get(kind, "Invoice")
+    details = [f"{icon('package')}**Build** {build}", f"{icon('card')}**{inv_label}** `{invoice_id}`"]
+    group = _group_info(invoice_id) if kind else None
+    if group and group["role"] == "member":                 # 2026-12-16: show staff whose group this add-on is in
+        owner = f"<@{group['owner_id']}>" + (f" ({group['owner_name']})" if group["owner_name"] else "")
+        details.append(f"{icon('user')}**Group add-on** of {owner} · `{group['owner_id']}`")
+        details.append(f"{icon('users') or icon('user')}**Group** {1 + group['addons']} people "
+                       f"(owner + {group['addons']} add-on{'' if group['addons'] == 1 else 's'})")
+    elif group:
+        details.append(f"{icon('crown') or icon('user')}**Group owner** · {group['addons']} add-on"
+                       f"{'' if group['addons'] == 1 else 's'} so far")
+    if expires_at:
+        try:
+            details.append(f"{icon('calendar')}**Expires** <t:{int(datetime.fromisoformat(expires_at).timestamp())}:D>")
+        except Exception:
+            details.append(f"{icon('calendar')}**Expires** {expires_at}")
+    if fac_authorised:
+        details.append(f"{icon('shield')}**FAC** Authorised")
+    if resetup:
+        details.append(f"{icon('refresh')}**Re-setup payment** " + ("Needed" if payment_needed else "Not needed"))
+    if confirmed_by:
+        steps = (f"### {icon('yes')}Setup complete\n"
+                 f"<@{member_id}> has the **{role_name}** role. Confirmed by <@{confirmed_by}>"
+                 + (f" <t:{confirmed_ts}:R>." if confirmed_ts else ".")
+                 + f"\n### {icon('clock')}Waiting for key creation\n"           # 2026-12-16: key is made on the key website
+                 "Staff are making your key now. You'll get a message here when it's ready.")
+    else:
+        if resetup:
+            first = (f"{icon('arrow')}Your re-setup needs a payment. Staff will tell you how to pay before they start.\n"
+                     if payment_needed else "")
+        else:                                    # first-time setup: ask for every alt account (added 2026-12-15)
+            first = (f"{icon('arrow')}You opened a **First Time Setup** ticket.\n"
+                     f"{icon('arrow')}**First, list your main Discord and all your alt Discord accounts in this ticket**: "
+                     "the name and ID of each one, like the card below. No alts? Say so.\n")
+            if group_owner:                      # 2026-12-16: the Group's owner, not one of its members
+                first += (f"{icon('user')}**You own a Group.** Tell each of your members to open a **Purchase** ticket "
+                          "in the void Discord and say they're joining your group. Staff add them, and each gets "
+                          "their own Invoice ID.\n")
+        steps = (f"### {icon('clock')}What happens next\n{first}"
+                 f"{icon('arrow')}A setup team member will claim your ticket and set you up"
+                 + (" again" if resetup else "") + ".\n"
+                 f"{icon('arrow')}Once it works, they press **Confirm Setup** and you get the **{role_name}** role.\n"
+                 "-# Nobody here yet? Press **Ping Setup Team** once instead of pinging staff.")
+    buttons = [_btn("Setup Confirmed" if confirmed_by else "Confirm Setup", 3, "ticket_confirm_setup", "yes",
+                    disabled=bool(confirmed_by)),
+               _btn("Ping Setup Team", 1, "ticket_ping_setup", "bell", disabled=bool(confirmed_by)),
+               *_staff_buttons()]
+    return _ticket_payload("resetup" if resetup else "setup", member_id=member_id, member_name=member_name,
+                           avatar_url=avatar_url, ticket_num=ticket_num, opened_ts=opened_ts, details=details,
+                           steps=steps, buttons=buttons, ping_line=ping_line,
+                           accent=0x57F287 if confirmed_by else None)
+
+
+def _fac_ticket_payload(*, member_id: int, member_name: str, avatar_url: str, ticket_num: str, opened_ts: int,
+                        ping_line: str = "") -> dict:
+    steps = (f"### {icon('clock')}What happens next\n"
+             f"{icon('arrow')}Management will review your request here.\n"
+             f"{icon('arrow')}If it's approved, they authorise FAC and tell you if your re-setup is free or needs a payment.\n"
+             f"{icon('arrow')}Then open a **Re-Setup** ticket to get set up again.\n"
+             "-# Nobody here yet? Press **Ping Management** once instead of pinging staff.")
+    return _ticket_payload("hwid_reset", member_id=member_id, member_name=member_name, avatar_url=avatar_url,
+                           ticket_num=ticket_num, opened_ts=opened_ts,
+                           details=[f"{icon('key')}**Request** FAC authorisation"], steps=steps,
+                           buttons=[_btn("Ping Management", 1, "ticket_ping_mgmt", "bell"), *_staff_buttons()],
+                           ping_line=ping_line)
+
+
+def _other_ticket_payload(cat_id: str, *, member_id: int, member_name: str, avatar_url: str, ticket_num: str,
+                          opened_ts: int, ping_line: str = "") -> dict:
+    cat = TICKET_CATEGORIES[cat_id]
+    steps = (f"### {icon('chat')}How we can help\n{TICKET_HELP.get(cat_id, TICKET_HELP['support'])}\n"
+             "-# A staff member will reply here. Please don't ping staff.")
+    return _ticket_payload(cat_id, member_id=member_id, member_name=member_name, avatar_url=avatar_url,
+                           ticket_num=ticket_num, opened_ts=opened_ts,
+                           details=[f"{icon(cat.get('emoji_key') or 'ticket')}**Topic** {cat['desc']}"], steps=steps,
+                           buttons=_staff_buttons(), ping_line=ping_line)
+
+
+async def _edit_channel_v2(channel_id: int, message_id: int, payload: dict) -> None:
+    """PATCH a Components V2 message (the bot's own) through Discord's REST API."""
+    url = f"https://discord.com/api/v10/channels/{channel_id}/messages/{message_id}"
+    headers = {"Authorization": f"Bot {CONFIG['token']}", "Content-Type": "application/json"}
+    body = {k: v for k, v in payload.items() if k != "allowed_mentions"}
+    async with aiohttp.ClientSession() as session:
+        async with session.patch(url, json=body, headers=headers) as resp:
+            if resp.status not in (200, 201):
+                text = await resp.text()
+                log.error("_edit_channel_v2 %s/%s failed %d: %s", channel_id, message_id, resp.status, text)
+                raise RuntimeError(f"Discord API {resp.status}")
+
+
+def _setup_ticket_ping(guild: discord.Guild, member_id: int) -> str:
+    admin_role = guild.get_role(CONFIG["admin_role_id"])
+    return f"<@{member_id}> {admin_role.mention if admin_role else ''}".strip()
+
+
+async def _find_member(guild: discord.Guild, member_id: Optional[int]):
+    """The member, or None. This bot runs without the member list (intents.members is off), so
+    guild.get_member() is usually empty: ask Discord when it is (fixed 2026-12-15, roles weren't given)."""
+    if not member_id:
+        return None
+    member = guild.get_member(member_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(member_id)
+        except discord.HTTPException:
+            member = None
+    return member
+
+
+def _ticket_opener_id(channel) -> Optional[int]:
+    m = re.search(r"\((\d+)\)", getattr(channel, "topic", None) or "")
+    return int(m.group(1)) if m else None
+
+
+async def _ping_team(interaction: discord.Interaction, role: Optional[discord.Role], team: str) -> None:
+    """Ping Setup Team / Ping Management: the opener (or staff) pings the team once every 10 minutes."""
+    channel, user = interaction.channel, interaction.user
+    opener = _ticket_opener_id(channel)
+    staff = _can_confirm_setup(user)
+    if not staff and user.id != opener:
+        await _reply_v2(interaction, Card(description="Only the person who opened this ticket can use this.",
+                                          color=ui_v2.ERROR_COLOR, icon="error"))
+        return
+    if role is None:
+        await _reply_v2(interaction, Card(description=f"There's no {team} role set up. Please wait for staff.",
+                                          color=ui_v2.WARN_COLOR, icon="warn"))
+        return
+    now = int(datetime.now(timezone.utc).timestamp())
+    last = _last_team_ping.get(channel.id, 0)
+    if now - last < PING_COOLDOWN_S:
+        await _reply_v2(interaction, Card(
+            description=f"The team was already pinged <t:{last}:R>. You can ping again <t:{last + PING_COOLDOWN_S}:R>.",
+            color=ui_v2.WARN_COLOR, icon="clock"))
+        return
+    _last_team_ping[channel.id] = now
+    await channel.send(
+        view=Card(description=f"{role.mention} {user.mention} is waiting for help in this ticket.",
+                  color=ui_v2.INFO_COLOR, icon="bell").view(),
+        allowed_mentions=discord.AllowedMentions(everyone=False, users=False, roles=[role]),
+    )
+    await _reply_v2(interaction, Card(description=f"{team} pinged. They'll be with you as soon as they can.",
+                                      color=ui_v2.OK_COLOR, icon="ok"))
+    log.info("%s pinged in %s by %s", team, channel.id, user.id)
 
 
 class TicketControlView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
+
+    @discord.ui.button(label="Confirm Setup", style=discord.ButtonStyle.success, custom_id="ticket_confirm_setup")
+    async def confirm_setup_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        """Setup works: give the buyer their build's role and mark the ticket confirmed (added 2026-12-15)."""
+        if not _can_confirm_setup(interaction.user):
+            await _reply_v2(interaction, Card(description="Only the setup team can confirm a setup.",
+                                              color=ui_v2.ERROR_COLOR, icon="error"))
+            return
+        guild, channel = interaction.guild, interaction.channel
+        with get_db() as _db:
+            row = _db.execute("SELECT * FROM tickets WHERE channel_id = ?", (str(channel.id),)).fetchone()
+        if not row or row["type"] != "setup":
+            await _reply_v2(interaction, Card(description="This button is for setup tickets.",
+                                              color=ui_v2.ERROR_COLOR, icon="error"))
+            return
+        if (row["resolution"] or "") == "setup_confirmed":
+            await _reply_v2(interaction, Card(description="This setup was already confirmed.",
+                                              color=ui_v2.WARN_COLOR, icon="warn"))
+            return
+        member_id = int(row["discord_id"])
+        member = await _find_member(guild, member_id)
+        if member is None:
+            await _reply_v2(interaction, Card(description=f"<@{member_id}> isn't in this server any more.",
+                                              color=ui_v2.ERROR_COLOR, icon="error"))
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        resetup = (row["category"] or "") == RESETUP_LABEL
+        _, payment_needed = _needs_resetup(member)
+        build_role = _build_role(guild, row["product"])
+        verified = guild.get_role(CONFIG["verified_role_id"])
+        give = [r for r in (build_role, verified) if r and r not in member.roles]
+        take = [r for r in (guild.get_role(CONFIG["resetup_needed_role_id"]),
+                            guild.get_role(CONFIG["resetup_needed_payment_role_id"])) if r and r in member.roles]
+        reason = f"Setup confirmed by {interaction.user} ({interaction.user.id}) in ticket #{row['ticket_num']}"
+        try:
+            if give:
+                await member.add_roles(*give, reason=reason)
+            if take:
+                await member.remove_roles(*take, reason=reason)
+        except discord.Forbidden:
+            await interaction.followup.send(view=Card(
+                description="I'm not allowed to give that role. My role must be above it in Server Settings > Roles.",
+                color=ui_v2.ERROR_COLOR, icon="error").view(), ephemeral=True)
+            return
+        except discord.HTTPException as ex:
+            await interaction.followup.send(view=Card(description=f"Discord refused the role change: {ex}",
+                                                      color=ui_v2.ERROR_COLOR, icon="error").view(), ephemeral=True)
+            return
+
+        now = datetime.now(timezone.utc)
+        with get_db() as _db:
+            _db.execute(
+                "UPDATE tickets SET resolution = 'setup_confirmed', assigned_to = COALESCE(assigned_to, ?), "
+                "notes = TRIM(COALESCE(notes, '') || ' ' || ?) WHERE channel_id = ?",
+                (str(interaction.user.id), f"Setup confirmed by {interaction.user.id} at {now.isoformat()}.",
+                 str(channel.id)),
+            )
+            _db.commit()
+            fac = _db.execute("SELECT 1 FROM tickets WHERE discord_id = ? AND fac_authorised = 1 LIMIT 1",
+                              (str(member_id),)).fetchone()
+
+        try:
+            opened_ts = int(datetime.fromisoformat(row["opened_at"]).timestamp())
+        except Exception:
+            opened_ts = int(now.timestamp())
+        try:
+            await _edit_channel_v2(channel.id, interaction.message.id, _setup_ticket_payload(
+                member_id=member_id, member_name=member.name, avatar_url=member.display_avatar.url,
+                product=row["product"], invoice_id=row["invoice_id"], expires_at=row["expires_at"],
+                fac_authorised=bool(fac), ticket_num=row["ticket_num"], opened_ts=opened_ts,
+                ping_line=_setup_ticket_ping(guild, member_id), role_name=build_role.name if build_role else None,
+                resetup=resetup, payment_needed=payment_needed,
+                confirmed_by=interaction.user.id, confirmed_ts=int(now.timestamp())))
+        except Exception as ex:
+            log.warning("Confirm Setup: couldn't update the ticket card in %s: %s", channel.id, ex)
+
+        given = ", ".join(f"**{r.name}**" for r in give) or "nothing new (they already had their roles)"
+        lines = [f"{member.mention} was given {given}."]
+        if take:
+            lines.append(f"Taken off: {', '.join(f'**{r.name}**' for r in take)}.")
+        lines.append(f"Confirmed by {interaction.user.mention}.")
+        lines.append(f"\n{icon('clock')}**Waiting for key creation.** You'll get a message here when your key is ready.")
+        if not build_role:
+            lines.append(f"-# This server has no role for the **{_build_label(row['product'])}** build, "
+                         "so no build role was given.")
+        await channel.send(
+            view=Card("Setup complete", "\n".join(lines), color=ui_v2.OK_COLOR, icon="ok").view(),
+            allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member]),
+        )
+        await interaction.followup.send(view=Card(description=f"Setup confirmed for {member.mention}.",
+                                                  color=ui_v2.OK_COLOR, icon="ok").view(), ephemeral=True)
+        log.info("Setup confirmed for %s in ticket %s by %s (gave %s, took %s)", member_id, row["ticket_num"],
+                 interaction.user.id, [r.name for r in give], [r.name for r in take])
+
+    @discord.ui.button(label="Ping Setup Team", style=discord.ButtonStyle.primary, custom_id="ticket_ping_setup")
+    async def ping_setup_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await _ping_team(interaction, _setup_team_role(interaction.guild), "Setup Team")
+
+    @discord.ui.button(label="Ping Management", style=discord.ButtonStyle.primary, custom_id="ticket_ping_mgmt")
+    async def ping_mgmt_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await _ping_team(interaction, interaction.guild.get_role(CONFIG["management_role_id"]), "Management")
 
     @discord.ui.button(label="Close Ticket", style=discord.ButtonStyle.danger, custom_id="ticket_close")
     async def close_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1416,8 +1880,7 @@ class TicketControlView(discord.ui.View):
 
     @discord.ui.button(label="Claim", style=discord.ButtonStyle.secondary, custom_id="ticket_claim")
     async def claim_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        admin_role = interaction.guild.get_role(CONFIG["admin_role_id"])
-        if not ((admin_role and admin_role in interaction.user.roles) or _is_owner(interaction.user)):
+        if not _can_confirm_setup(interaction.user):
             await _reply_v2(
                 interaction,
                 Card(description="Only staff can claim tickets.", color=ui_v2.ERROR_COLOR, icon="error"),
@@ -1434,11 +1897,14 @@ class TicketControlView(discord.ui.View):
             await channel.edit(topic=new_topic[:1024])
         except Exception:
             pass
+        with get_db() as _db:
+            _db.execute("UPDATE tickets SET claimed_by = ? WHERE channel_id = ?", (str(interaction.user.id), str(channel.id)))
+            _db.commit()
 
         await _reply_v2(
             interaction,
             Card(
-                description=f"**{interaction.user.mention}** has claimed this ticket.",
+                description=f"{interaction.user.mention} **claimed this ticket** and will help you from here.",
                 color=ui_v2.INFO_COLOR,
                 icon="handshake",
             ),
@@ -1448,8 +1914,7 @@ class TicketControlView(discord.ui.View):
 
     @discord.ui.button(label="Add User", style=discord.ButtonStyle.primary, custom_id="ticket_add_user")
     async def add_user_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        admin_role = interaction.guild.get_role(CONFIG["admin_role_id"])
-        if not ((admin_role and admin_role in interaction.user.roles) or _is_owner(interaction.user)):
+        if not _can_confirm_setup(interaction.user):
             await _reply_v2(
                 interaction,
                 Card(description="Only staff can add users to tickets.", color=ui_v2.ERROR_COLOR, icon="error"),
@@ -1461,119 +1926,139 @@ class TicketControlView(discord.ui.View):
 def _fac_action_card() -> Card:
     """Card of the management-action message in FAC Resetting tickets (sent with FACAuthoriseView)."""
     return Card(
-        "Management Action",
-        "Only management can authorise FAC. Click the button below once authorised.",
+        "Authorise FAC",
+        "Management only. Once you've approved the request, pick whether their re-setup is free:\n"
+        f"{icon('arrow')}**No Payment Needed** gives the **Re-Setup (No Payment)** role.\n"
+        f"{icon('arrow')}**Payment Needed** gives the **Re-Setup (Payment Needed)** role.",
         color=0xFEE75C,
         icon="shield",
     )
 
 
 class FACAuthoriseView(discord.ui.ActionRow):
-    """Management-only action row, sent under _fac_action_card() inside FAC Resetting tickets."""
+    """Management-only action row, sent under _fac_action_card() inside FAC Resetting tickets.
+    Since 2026-12-15 management choose whether the re-setup needs a payment; each choice gives its own role.
+    (The old single button had the id fac_authorise; it keeps that id and means "no payment needed".)"""
     def __init__(self):
         super().__init__()
 
-    @discord.ui.button(label="Authorise FAC", style=discord.ButtonStyle.success, custom_id="fac_authorise")
+    @discord.ui.button(label="No Payment Needed", style=discord.ButtonStyle.success, custom_id="fac_authorise")
     async def authorise_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        mgmt_role = interaction.guild.get_role(CONFIG["management_role_id"])
-        if not ((mgmt_role and mgmt_role in interaction.user.roles) or _is_owner(interaction.user)):
-            await _reply_v2(
-                interaction,
-                Card(description="Only management can authorise FAC.", color=ui_v2.ERROR_COLOR, icon="error"),
-            )
-            return
+        await _authorise_fac(interaction, payment_needed=False)
 
-        # Pull the ticket opener from the channel topic
-        channel = interaction.channel
-        opener_id = None
-        if channel.topic:
-            m = re.search(r'\((\d+)\)', channel.topic)
-            if m:
-                opener_id = int(m.group(1))
+    @discord.ui.button(label="Payment Needed", style=discord.ButtonStyle.primary, custom_id="fac_authorise_paid")
+    async def authorise_paid_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await _authorise_fac(interaction, payment_needed=True)
 
-        opener = channel.guild.get_member(opener_id) if opener_id else None
-        opener_mention = opener.mention if opener else f"<@{opener_id}>" if opener_id else "the user"
 
-        # Fetch invoice_id for this ticket from DB
-        ticket_invoice_id = None
-        with get_db() as _db:
-            _row = _db.execute(
-                "SELECT invoice_id FROM tickets WHERE channel_id = ?",
-                (str(channel.id),),
-            ).fetchone()
-            if _row:
-                ticket_invoice_id = _row["invoice_id"]
-
-        # Store FAC authorisation in the ticket row
-        now_iso = datetime.now(timezone.utc).isoformat()
-        with get_db() as _db:
-            _db.execute(
-                "UPDATE tickets SET fac_authorised = 1, fac_authorised_at = ? WHERE channel_id = ?",
-                (now_iso, str(channel.id)),
-            )
-            _db.commit()
-
-        # Assign Re-Setup Needed role to the opener
-        if opener:
-            resetup_role = interaction.guild.get_role(CONFIG["resetup_needed_role_id"])
-            if resetup_role:
-                try:
-                    await opener.add_roles(resetup_role, reason="FAC authorised via ticket")
-                except Exception as _ex:
-                    log.warning("Could not assign Re-Setup Needed role to %s: %s", opener_id, _ex)
-
-        # Disable this button so it can only fire once. This row is shared by every
-        # FAC message, so re-send the whole card with a fresh, disabled row instead.
-        done = FACAuthoriseView()
-        done.authorise_btn.disabled = True
-        done.authorise_btn.label = "FAC Authorised"
-        await interaction.message.edit(
-            view=_fac_action_card().view(done),
-            allowed_mentions=ui_v2.NO_PINGS,
-        )
-
-        inv_line = f"**Invoice** `{ticket_invoice_id}`\n" if ticket_invoice_id else ""
+async def _authorise_fac(interaction: discord.Interaction, *, payment_needed: bool) -> None:
+    mgmt_role = interaction.guild.get_role(CONFIG["management_role_id"])
+    if not ((mgmt_role and mgmt_role in interaction.user.roles) or _is_owner(interaction.user)):
         await _reply_v2(
             interaction,
-            Card(
-                "FAC Authorised",
-                f"{opener_mention} has been authorised to use FAC.\n\n"
-                f"{inv_line}"
-                f"**Authorised by** {interaction.user.mention} (`{interaction.user.name}`)\n\n"
-                "-# Close this ticket once you have communicated this to the user.",
-                color=ui_v2.OK_COLOR,
-                icon="verify",
-            ),
-            ephemeral=False,
+            Card(description="Only management can authorise FAC.", color=ui_v2.ERROR_COLOR, icon="error"),
         )
+        return
 
-        await send_log(
-            title="FAC Authorised",
-            icon_key="verify",
-            description=(
-                f"{opener_mention}\n"
-                f"`{opener.name if opener else opener_id}` - `{opener_id}`"
-            ),
-            color=0x57F287,
-            webhook_key="wh_tickets_opened",
-            fields=[
-                {"name": "Authorised by", "value": f"{interaction.user.mention} (`{interaction.user.name}`)", "inline": True},
-                {"name": "Invoice",       "value": f"`{ticket_invoice_id}`" if ticket_invoice_id else "N/A",  "inline": True},
-                {"name": "Channel",       "value": f"[#{channel.name}]({channel.jump_url})",                  "inline": True},
-            ],
-            footer=f"Opener ID: {opener_id}",
+    channel = interaction.channel
+    opener_id = _ticket_opener_id(channel)
+    opener = await _find_member(channel.guild, opener_id)
+    opener_mention = opener.mention if opener else f"<@{opener_id}>" if opener_id else "the user"
+
+    with get_db() as _db:
+        _row = _db.execute("SELECT invoice_id, fac_authorised FROM tickets WHERE channel_id = ?",
+                           (str(channel.id),)).fetchone()
+    ticket_invoice_id = _row["invoice_id"] if _row else None
+    if _row and _row["fac_authorised"]:
+        await _reply_v2(interaction, Card(description="FAC was already authorised in this ticket.",
+                                          color=ui_v2.WARN_COLOR, icon="warn"))
+        return
+
+    # The role for the choice; the other Reset Up role is taken off so they never have both
+    want = interaction.guild.get_role(CONFIG["resetup_needed_payment_role_id" if payment_needed else "resetup_needed_role_id"])
+    other = interaction.guild.get_role(CONFIG["resetup_needed_role_id" if payment_needed else "resetup_needed_payment_role_id"])
+    role_note = ""
+    if opener and want:
+        try:
+            await opener.add_roles(want, reason=f"FAC authorised by {interaction.user} ({'payment needed' if payment_needed else 'no payment needed'})")
+            if other and other in opener.roles:
+                await opener.remove_roles(other, reason="FAC authorised: the other Reset Up role")
+        except Exception as _ex:
+            log.warning("Could not give the Reset Up role to %s: %s", opener_id, _ex)
+            role_note = f"\n-# Couldn't give the **{want.name}** role: give it by hand."
+    elif not opener:
+        role_note = "\n-# They're not in the server, so no role was given."
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with get_db() as _db:
+        _db.execute(
+            "UPDATE tickets SET fac_authorised = 1, fac_authorised_at = ?, payment_status = ? WHERE channel_id = ?",
+            (now_iso, "resetup_payment_needed" if payment_needed else "resetup_free", str(channel.id)),
         )
-        log.info("FAC authorised for %s (invoice=%s) by %s in %s", opener_id, ticket_invoice_id, interaction.user, channel.name)
+        _db.commit()
+
+    # Both buttons go grey, the chosen one says what was picked. The row is shared by every FAC message,
+    # so the whole card is re-sent with a fresh row.
+    done = FACAuthoriseView()
+    for b in (done.authorise_btn, done.authorise_paid_btn):
+        b.disabled = True
+    chosen = done.authorise_paid_btn if payment_needed else done.authorise_btn
+    chosen.label = "Authorised · " + ("Payment Needed" if payment_needed else "No Payment Needed")
+    (done.authorise_btn if payment_needed else done.authorise_paid_btn).style = discord.ButtonStyle.secondary
+    await interaction.message.edit(view=_fac_action_card().view(done), allowed_mentions=ui_v2.NO_PINGS)
+
+    inv_line = f"**Invoice** `{ticket_invoice_id}`\n" if ticket_invoice_id else ""
+    await _reply_v2(
+        interaction,
+        Card(
+            "FAC Authorised",
+            f"{opener_mention} can now use FAC.\n\n"
+            f"**Re-setup** {'Payment needed' if payment_needed else 'Free'}"
+            + (f" · {want.mention}" if want else "") + "\n"
+            f"{inv_line}"
+            f"**Authorised by** {interaction.user.mention}\n\n"
+            f"{icon('arrow')}Next, open a **Re-Setup** ticket to get set up again."
+            + (" Staff will tell you how to pay first." if payment_needed else "")
+            + f"{role_note}\n-# Staff: close this ticket once they've seen this.",
+            color=ui_v2.OK_COLOR,
+            icon="verify",
+        ),
+        ephemeral=False,
+    )
+
+    await send_log(
+        title="FAC Authorised",
+        icon_key="verify",
+        description=(
+            f"{opener_mention}\n"
+            f"`{opener.name if opener else opener_id}` - `{opener_id}`"
+        ),
+        color=0x57F287,
+        webhook_key="wh_tickets_opened",
+        fields=[
+            {"name": "Authorised by", "value": f"{interaction.user.mention} (`{interaction.user.name}`)", "inline": True},
+            {"name": "Re-setup",      "value": "Payment needed" if payment_needed else "Free",            "inline": True},
+            {"name": "Invoice",       "value": f"`{ticket_invoice_id}`" if ticket_invoice_id else "N/A",  "inline": True},
+            {"name": "Channel",       "value": f"[#{channel.name}]({channel.jump_url})",                  "inline": True},
+        ],
+        footer=f"Opener ID: {opener_id}",
+    )
+    log.info("FAC authorised for %s (invoice=%s, payment needed=%s) by %s in %s",
+             opener_id, ticket_invoice_id, payment_needed, interaction.user, channel.name)
 
 
 class SetupInvoiceModal(discord.ui.Modal, title="Enter Your Invoice ID"):
-    """Shown when a user opens a setup ticket - validates invoice and pulls build info."""
+    """Shown when a user opens a setup or re-setup ticket - validates invoice and pulls build info."""
     invoice_input = discord.ui.TextInput(
         label="Invoice ID",
         placeholder="e.g. INV-XXXX-XXXX-XXXX-XXXX",
         min_length=5,
         max_length=40,
     )
+
+    def __init__(self, resetup: bool = False):
+        super().__init__(title="Re-Setup: Enter Your Invoice ID" if resetup else "Enter Your Invoice ID")
+        self.resetup = resetup
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
@@ -1612,6 +2097,7 @@ class SetupInvoiceModal(discord.ui.Modal, title="Enter Your Invoice ID"):
             invoice_id=invoice_id,
             product=product,
             expires_at=expires_at,
+            resetup=self.resetup,
         )
 
 
@@ -1622,10 +2108,19 @@ async def open_ticket(
     invoice_id: Optional[str] = None,
     product:    Optional[str] = None,
     expires_at: Optional[str] = None,
+    resetup:    bool = False,
 ):
     guild  = interaction.guild
     member = interaction.user
     cat_info = TICKET_CATEGORIES[cat_id]
+    # Re-setup (2026-12-15): opened with the Re-Setup button, or the opener has a Reset Up role
+    payment_needed = False
+    if cat_id == "setup":
+        has_reset_role, payment_needed = _needs_resetup(member)
+        resetup = resetup or has_reset_role
+    else:
+        resetup = False
+    cat_label = RESETUP_LABEL if resetup else cat_info["label"]
 
     # Check if the user already has any open ticket (search by user ID in topic)
     user_id_tag = f"({member.id})"
@@ -1657,7 +2152,8 @@ async def open_ticket(
         prod_slug = re.sub(r"[^a-z0-9-]", "", product.lower().replace(" ", "-"))[:16]
         # Clean username: lowercase, strip special chars, max 12 chars
         uname_slug = re.sub(r"[^a-z0-9]", "", member.name.lower())[:12]
-        channel_name = f"setup-{uname_slug}-{prod_slug}" if prod_slug else f"setup-{uname_slug}-{ticket_num_str}"
+        prefix = "resetup" if resetup else "setup"
+        channel_name = f"{prefix}-{uname_slug}-{prod_slug}" if prod_slug else f"{prefix}-{uname_slug}-{ticket_num_str}"
     else:
         # Build a clean channel name: {prefix}-{ticket_num}
         channel_name = f"{cat_info['channel_prefix']}-{ticket_num_str}"
@@ -1687,9 +2183,17 @@ async def open_ticket(
                 view_channel=True, send_messages=True,
                 read_message_history=True, manage_channels=True,
             )
+        # Setup and re-setup tickets: the Setup Team sees them too (Ping Setup Team pings them, 2026-12-15)
+        setup_team = _setup_team_role(guild) if cat_id == "setup" else None
+        if setup_team:
+            overwrites[setup_team] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True, attach_files=True,
+            )
 
-    # Get or create the per-type Discord category on demand
-    ticket_category = await _get_or_create_ticket_category(guild, cat_id)
+    # Get or create the per-type Discord category on demand (re-setups: their own, at the bottom)
+    ticket_category = await _get_or_create_ticket_category(guild, "resetup" if resetup else cat_id)
+    if resetup and ticket_category is not None:
+        await _move_category_to_bottom(guild, ticket_category)
     log.info(
         "open_ticket: resolved category for %s = %s",
         cat_id,
@@ -1697,7 +2201,7 @@ async def open_ticket(
     )
 
     # Topic stores all parseable metadata: category | user (id) | #num
-    topic = f"{cat_info['label']} | {member.name} ({member.id}) | #{ticket_num_str}"
+    topic = f"{cat_label} | {member.name} ({member.id}) | #{ticket_num_str}"
     channel = await guild.create_text_channel(
         name=channel_name,
         category=ticket_category,
@@ -1718,7 +2222,7 @@ async def open_ticket(
                 str(guild.id),
                 str(member.id),
                 cat_id,
-                cat_info["label"],
+                cat_label,
                 _opened_at_iso,
                 invoice_id,
                 product,
@@ -1737,80 +2241,45 @@ async def open_ticket(
             ).fetchone()
             fac_authorised = bool(_fa)
 
-    # --- Rich ticket open message (Components V2) ---
+    # --- Ticket card (Components V2, redone 2026-12-15) ---
     now_ts = int(discord.utils.utcnow().timestamp())
-    if cat_id == "setup" and invoice_id:
-        # Setup ticket: show build, invoice and user identity so staff see everything
-        exp_str = ""
-        if expires_at:
-            try:
-                from datetime import datetime as _dt
-                exp_ts = int(_dt.fromisoformat(expires_at).timestamp())
-                exp_str = f"\n**Expires** <t:{exp_ts}:D>"
-            except Exception:
-                exp_str = f"\n**Expires** {expires_at}"
-        fac_line = "**FAC Authorised** Yes\n" if fac_authorised else ""
-        text = (
-            f"## {icon('file')}Setup Ticket\n\n"
-            f"Welcome, {member.mention} - a setup team member will be with you shortly.\n\n"
-            f"**User** {member.mention} (`{member.name}`) - `{member.id}`\n"
-            f"**Build** {product or 'Unknown'}{exp_str}\n"
-            f"**Invoice** `{invoice_id}`\n"
-            f"{fac_line}"
-            f"**Ticket** #{ticket_num_str} - **Opened** <t:{now_ts}:R>\n\n"
-            "Please wait for a setup team member. "
-            "Do not ping staff - you will be pinged when someone is available.\n\n"
-            "-# Use the buttons below to manage this ticket."
-        )
-    elif is_fac:
-        text = (
-            f"## {icon('chip')}FAC Resetting Ticket\n\n"
-            f"Welcome, {member.mention} (`{member.name}`) - a management member will be with you shortly.\n\n"
-            f"**User** {member.mention} (`{member.name}`) - `{member.id}`\n"
-            f"**Ticket** #{ticket_num_str} - **Opened** <t:{now_ts}:R>\n\n"
-            "Please wait for a management team member to review your request.\n\n"
-            "-# Use the buttons below to manage this ticket."
-        )
-    else:
-        text = (
-            f"## {icon('ticket')}{cat_info['label']} Ticket\n\n"
-            f"Welcome, {member.mention} (`{member.name}`) - a staff member will be with you shortly.\n\n"
-            f"**User** `{member.name}` - `{member.id}`\n"
-            f"**Category** {cat_info['desc']}\n"
-            f"**Ticket** #{ticket_num_str} - **Opened** <t:{now_ts}:R>\n\n"
-            "Please describe your issue in detail. "
-            "Include any relevant screenshots, order IDs, or error messages.\n\n"
-            "-# Use the buttons below to manage this ticket."
-        )
-
-    # FAC tickets ping management; all others ping admin
+    # FAC tickets ping management; all others ping admin (Support Team)
     if is_fac:
         mention_str = mgmt_role.mention if mgmt_role else ""
     else:
         mention_str = admin_role.mention if admin_role else ""
-
-    # Build Components V2 ticket open message
-    _ticket_payload = dict(_v2_container([
-        {"type": 10, "content": text},
-        {"type": 14},
-        {
-            "type": 1,
-            "components": [
-                {"type": 2, "label": "Close Ticket", "style": 4, "custom_id": "ticket_close"},
-                {"type": 2, "label": "Claim",        "style": 2, "custom_id": "ticket_claim"},
-                {"type": 2, "label": "Add User",     "style": 1, "custom_id": "ticket_add_user"},
-            ],
-        },
-    ], accent=0x5865F2))
-    # Components V2 forbids the legacy 'content' field. Put the ping in a
-    # top-level TextDisplay above the container; allowed_mentions makes it notify.
     ping_line = f"{member.mention} {mention_str}".strip()
-    if ping_line:
-        _ticket_payload["components"].insert(0, {"type": 10, "content": ping_line})
-    _ticket_payload["allowed_mentions"] = {"parse": ["users", "roles"]}
+    who = dict(member_id=member.id, member_name=member.name, avatar_url=member.display_avatar.url,
+               ticket_num=ticket_num_str, opened_ts=now_ts, ping_line=ping_line)
+    if cat_id == "setup" and invoice_id:
+        build_role = _build_role(guild, product)
+        group_owner = False
+        if (product or "").lower() == "group" and not resetup:
+            try:
+                with get_db() as conn:
+                    group_owner = conn.execute("SELECT 1 FROM group_members WHERE UPPER(invoice_id) = ?",
+                                               (invoice_id.upper(),)).fetchone() is None
+            except Exception:
+                group_owner = True            # no group_members table yet: nobody has been added as a member
+        _ticket_payload = _setup_ticket_payload(
+            **who, product=product, invoice_id=invoice_id, expires_at=expires_at, fac_authorised=fac_authorised,
+            role_name=build_role.name if build_role else None, resetup=resetup, payment_needed=payment_needed,
+            group_owner=group_owner)
+    elif is_fac:
+        _ticket_payload = _fac_ticket_payload(**who)
+    else:
+        _ticket_payload = _other_ticket_payload(cat_id, **who)
+    _ticket_payload["allowed_mentions"] = {"parse": ["roles"], "users": [str(member.id)]}   # not the group owner it names
     await _post_channel_v2(channel, _ticket_payload)
 
-    # FAC tickets get a second management-action message with the Authorise button.
+    # First-time setup tickets get a second card asking for their alt accounts (added 2026-12-15)
+    if cat_id == "setup" and invoice_id and not resetup:
+        try:
+            await _post_channel_v2(channel, _alt_accounts_payload())
+        except Exception as ex:
+            log.warning("Setup ticket %s: couldn't post the alt accounts card: %s", ticket_num_str, ex)
+
+    # FAC tickets get a second management-action message with the Authorise buttons.
     # Sent via discord.py (not raw JSON) so the authorise click can re-send the same layout.
     if is_fac:
         await channel.send(
@@ -1841,7 +2310,7 @@ async def open_ticket(
         thumbnail_url=str(member.display_avatar.url),
         fields=[
             {"name": "Ticket",        "value": f"#{ticket_num_str}",                                "inline": True},
-            {"name": "Category",      "value": cat_info["label"],                                   "inline": True},
+            {"name": "Category",      "value": cat_label,                                           "inline": True},
             {"name": "Channel",       "value": f"[#{channel.name}]({channel.jump_url})",            "inline": True},
             {"name": "Account Age",   "value": f"{account_age:,} days",                             "inline": True},
             {"name": "Joined Server", "value": f"<t:{int(member.joined_at.timestamp())}:R>" if member.joined_at else "Unknown", "inline": True},
@@ -1868,7 +2337,7 @@ async def _dm_ticket_closed(
 
     try:
         opener_id = int(match.group(1))
-        opener = channel.guild.get_member(opener_id)
+        opener = await _find_member(channel.guild, opener_id)
         if not opener:
             return
 
@@ -1903,6 +2372,9 @@ async def _dm_ticket_closed(
         log.warning("Failed to DM ticket opener: %s", exc)
 
 
+_closing_channels: dict = {}   # channel id -> when Close started: a second Close within a minute does nothing (2026-12-15)
+
+
 async def close_ticket(interaction: discord.Interaction, reason: str = "No reason provided"):
     channel = interaction.channel
     admin_role = interaction.guild.get_role(CONFIG["admin_role_id"])
@@ -1917,12 +2389,20 @@ async def close_ticket(interaction: discord.Interaction, reason: str = "No reaso
         )
         return
 
+    # Close pressed twice (or by two people): only the first one runs, so one transcript and one DM
+    started = _closing_channels.get(channel.id, 0)
+    if time.time() - started < 60:
+        await _reply_v2(interaction, Card(description="This ticket is already closing.",
+                                          color=ui_v2.WARN_COLOR, icon="clock"))
+        return
+    _closing_channels[channel.id] = time.time()
+
     # Acknowledge immediately with a closing card inside the channel
     close_card = Card(
-        "Ticket Closing",
+        "Closing Ticket",
         f"**Closed by** {interaction.user.mention}\n"
         f"**Reason** {reason}\n\n"
-        "-# Collecting transcript and deleting channel...",
+        "-# Saving the transcript, then this channel is deleted. The opener gets a copy by DM.",
         color=ui_v2.ERROR_COLOR,
         icon="lock",
     )
@@ -1943,7 +2423,7 @@ async def close_ticket(interaction: discord.Interaction, reason: str = "No reaso
     uid_match = re.search(r'\((\d+)\)', channel.topic or "")
     if uid_match:
         opener_id  = int(uid_match.group(1))
-        opener_obj = channel.guild.get_member(opener_id)
+        opener_obj = await _find_member(channel.guild, opener_id)
         if opener_obj:
             opener_mention = f"{opener_obj.mention} `{opener_obj.name}` (`{opener_id}`)"
             opener_name    = opener_obj.name
@@ -2048,11 +2528,40 @@ async def close_ticket(interaction: discord.Interaction, reason: str = "No reaso
         close_reason   = reason,
     )
 
+    # --- Ask the opener to rate the ticket: the staff who helped, and the product if they bought it (2026-12-20) ---
+    if uid_match:
+        try:
+            with get_db() as _db:
+                _row = _db.execute("SELECT id, product FROM tickets WHERE channel_id = ?", (str(channel.id),)).fetchone()
+            _opener = await _find_member(channel.guild, int(uid_match.group(1)))
+            if _row and _opener:
+                _extra = [interaction.user] if isinstance(interaction.user, discord.Member) else []
+                await ticket_reviews.send_prompt(
+                    _opener, ticket_id=_row["id"], ticket_num=ticket_num_str, category=cat_label,
+                    staff=ticket_reviews.staff_from_messages(all_messages, _opener.id, _can_confirm_setup, _extra),
+                    product=_row["product"])
+        except Exception as ex:
+            log.warning("Review card for %s failed: %s", channel.name, ex)
+
     # Stash cat_id before the channel is deleted
     closing_cat_id = _cat_id_for_channel(channel)
 
+    # Record the close, so the key website's Orders page knows the ticket is gone (2026-12-16)
+    try:
+        with get_db() as conn:
+            conn.execute("UPDATE tickets SET status = 'closed', closed_at = ?, closed_by = ? "
+                         "WHERE channel_id = ? AND status != 'closed'",
+                         (datetime.now(timezone.utc).isoformat(), str(interaction.user.id), str(channel.id)))
+    except Exception as ex:
+        log.warning("Could not mark ticket closed channel=%s: %s", channel.id, ex)
+
     await asyncio.sleep(3)
-    await channel.delete(reason=f"Ticket #{ticket_num_str} closed by {interaction.user}: {reason}")
+    try:
+        await channel.delete(reason=f"Ticket #{ticket_num_str} closed by {interaction.user}: {reason}")
+    except discord.NotFound:
+        pass                                  # already deleted
+    finally:
+        _closing_channels.pop(channel.id, None)
 
     # Delete the category if it is now empty
     if closing_cat_id:
@@ -2099,6 +2608,15 @@ async def _verify_invoice(interaction: discord.Interaction, invoice_id: str) -> 
             role_assigned = True  # already had it
 
     log.info("Verified user=%s invoice=%s role_assigned=%s", member.id, invoice_id, role_assigned)
+    # Record it, so the key website's Orders page shows who has verified (2026-12-16)
+    try:
+        with get_db() as conn:
+            conn.execute("INSERT INTO audit_log (timestamp, bot_source, action, actor_id, target_id, detail) "
+                         "VALUES (?,?,?,?,?,?)",
+                         (datetime.now(timezone.utc).isoformat(), "customer", "VERIFIED", str(member.id), invoice_id,
+                          "role given" if role_assigned else "role not given"))
+    except Exception as ex:
+        log.warning("Could not record verify user=%s: %s", member.id, ex)
     try:
         await send_log(
             title="User Verified",
@@ -2106,14 +2624,16 @@ async def _verify_invoice(interaction: discord.Interaction, invoice_id: str) -> 
             description=f"{member.mention} (`{member.name}` - `{member.id}`)",
             color=0x57F287,
             webhook_key="wh_verifications",
-            fields=[{"name": "Invoice ID", "value": f"`{invoice_id}`", "inline": True}],
+            fields=[{"name": _invoice_label(invoice_id), "value": f"`{invoice_id}`", "inline": True}],
             footer=f"User ID: {member.id}",
         )
     except Exception as ex:
         log.warning("Verify log failed: %s", ex)
 
     if role_assigned:
-        return ui_v2.ok_card("Verified", "You now have access to the server.")
+        label = _invoice_label(invoice_id)
+        extra = f"\nThat's your **{label}**." if label != "Invoice ID" else ""
+        return ui_v2.ok_card("Verified", "You now have access to the server." + extra)
     return ui_v2.warn_card("Verified", "Role could not be assigned - contact staff.")
 
 
@@ -2471,6 +2991,7 @@ async def on_ready():
     bot.add_view(VerifyView())
     bot.add_view(HWIDView())
     bot.add_view(SetupPingsView())
+    ticket_reviews.setup(bot, db_path=CONFIG["db_path"], source="customer", server_name="Void | Customers")
 
     if not deliver_pending_keys.is_running():
         deliver_pending_keys.start()
@@ -2513,21 +3034,8 @@ async def on_ready():
 
 # ─── SLASH COMMANDS ───────────────────────────────────────────────────────────
 
-@bot.tree.command(name="setup-tickets", description="[Admin] Post the ticket panel in the current channel.")
-@app_commands.checks.has_any_role(*SETUP_ROLE_IDS)
-async def setup_tickets(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-    await _post_channel_v2(interaction.channel, _ticket_panel_payload())
-    await interaction.followup.send(f"{icon('verify')}Ticket panel posted.", ephemeral=True)
-
-
-@bot.tree.command(name="setup-verify", description="[Admin] Post the verification panel in the current channel.")
-@app_commands.checks.has_any_role(*SETUP_ROLE_IDS)
-async def setup_verify(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-    await _post_channel_v2(interaction.channel, _verify_panel_payload())
-    await interaction.followup.send(f"{icon('verify')}Verification panel posted.", ephemeral=True)
-
+# /setup-tickets, /setup-verify, /setup-rules and /setup-info were taken off 2026-12-20 (the panels they posted
+# keep working); they are in customer_bot.py.bak-20261220-setupcmds.
 
 @bot.tree.command(name="setup-hwid", description="[Admin] Post the HWID reset panel in the current channel.")
 @app_commands.checks.has_any_role(*SETUP_ROLE_IDS)
@@ -2537,25 +3045,58 @@ async def setup_hwid(interaction: discord.Interaction):
     await interaction.followup.send(f"{icon('verify')}HWID panel posted.", ephemeral=True)
 
 
-@bot.tree.command(name="setup-rules", description="[Admin] Post the rules in the current channel.")
-@app_commands.checks.has_any_role(*SETUP_ROLE_IDS)
-async def setup_rules(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-    await _post_channel_v2(interaction.channel, _rules_panel_payload())
-    await interaction.followup.send(f"{icon('verify')}Rules posted.", ephemeral=True)
+# /open-guide (2026-12-20): shows the customer how to open Void, in their setup ticket. Only in setup and re-setup
+# tickets, and only for Management and the roles above it. The steps are the "In FiveM" part of the staff bot's
+# /setupguide.
+def _is_management_plus(member) -> bool:
+    """Management or any role ranked above it (owners and Discord administrators too)."""
+    if _is_owner(member) or getattr(getattr(member, "guild_permissions", None), "administrator", False):
+        return True
+    mgmt = member.guild.get_role(CONFIG["management_role_id"]) if CONFIG["management_role_id"] else None
+    return bool(mgmt) and any(r >= mgmt for r in getattr(member, "roles", []))
 
 
-@bot.tree.command(name="setup-info", description="[Admin] Post the setup instructions in the current channel.")
-@app_commands.checks.has_any_role(*SETUP_ROLE_IDS)
-async def setup_info_cmd(interaction: discord.Interaction):
+def _open_guide_card() -> Card:
+    card = Card(title="How to open Void", icon="file", color=BRAND_COLOR,
+                description="Your setup is done. This is how you open Void each time you play.")
+    card.add_field(name="Open it", value=(
+        "1. Open FiveM and join a server\n"
+        "2. Press **F5** to inject\n"
+        "3. Log in with your Discord ID and password"))
+    card.add_field(name="Keys", value=(
+        "**F5** inject\n"
+        "**F7** clean\n"
+        "**F11** unload"))
+    card.add_field(name="Good to know", value=(
+        "- One inject per PC session\n"
+        "- Closed your game? To inject again, open the menu and click **Reinject**\n"
+        "- Before you close the game, unload it (F11 or from the menu)"))
+    return card
+
+
+@bot.tree.command(name="open-guide", description="[Management] Show the customer how to open Void (setup tickets only).")
+async def open_guide_cmd(interaction: discord.Interaction):
+    if not _is_management_plus(interaction.user):
+        await _reply_v2(interaction, Card(description="Only Management and above can use this.",
+                                          color=ui_v2.ERROR_COLOR, icon="error"))
+        return
+    channel = interaction.channel
+    with get_db() as _db:
+        row = _db.execute("SELECT * FROM tickets WHERE channel_id = ?", (str(channel.id),)).fetchone()
+    is_setup = (row is not None and row["type"] == "setup") or (
+        isinstance(channel, discord.TextChannel) and _cat_id_for_channel(channel) in ("setup", "resetup"))
+    if not is_setup:
+        await _reply_v2(interaction, Card(description="This only works in a setup ticket.",
+                                          color=ui_v2.ERROR_COLOR, icon="error"))
+        return
     await interaction.response.defer(ephemeral=True)
-    guild = interaction.guild
-    ticket_ch = guild.get_channel(CONFIG["ticket_channel_id"])
-    ticket_ref = ticket_ch.mention if ticket_ch else "#open-a-ticket"
-    alerts_ch = guild.get_channel(CONFIG["setup_alerts_channel_id"]) if CONFIG["setup_alerts_channel_id"] else None
-    alerts_ref = alerts_ch.mention if alerts_ch else "#setup-alerts"
-    await _post_channel_v2(interaction.channel, _setup_info_payload(ticket_ref, alerts_ref))
-    await interaction.followup.send(f"{icon('verify')}Setup info posted.", ephemeral=True)
+    payload = ui_v2.payload(_branded(_open_guide_card()))
+    if row is not None and row["discord_id"]:
+        payload["components"].insert(0, {"type": 10, "content": f"<@{row['discord_id']}>"})
+        payload["allowed_mentions"] = {"users": [str(row["discord_id"])]}   # ping the customer, nobody else
+    await _post_channel_v2(channel, payload)
+    log.info("/open-guide posted in #%s by %s", channel.name, interaction.user.id)
+    await interaction.followup.send(f"{icon('verify')}Guide posted.", ephemeral=True)
 
 
 @bot.tree.command(name="key", description="Check your license key status.")

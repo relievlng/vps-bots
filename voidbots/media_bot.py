@@ -2,10 +2,12 @@
 """
 Void Media bot - staff give someone their own media space.
 
-  /media create member:@someone [name] [public] [color]
-      Makes a role named after the space and gives it to that person, then a category with a text
-      channel and a voice channel. Private by default: only that role, staff and this bot can see it.
-      public:True -> everyone can see it and join the voice channel, but only the role can post.
+  /media create member:@someone [color]
+      Makes a role named after the space (shown separately in the member list; at start the bot switches
+      that on for older spaces' roles too, 2026-12-19) and gives it to that person, then a category with a text
+      channel and a voice channel. Always private: only that role, staff and this bot can see it.
+      The bot names every space itself, by number: the first one is "1", the next "2", and so on (a
+      number freed by /media remove is used again). The name and public options were taken off 2026-12-13.
   /media remove user:@someone
       Deletes that space (every channel in its category, the category and the role) after a confirm button.
   /media list
@@ -100,6 +102,16 @@ def _ensure_tables() -> None:
                    PRIMARY KEY (guild_id, owner_id)
                )"""
         )
+        # 1 once the clip requirements card is posted in the space (2026-12-19)
+        cols = [c["name"] for c in db.execute("PRAGMA table_info(media_spaces)")]
+        if "rules_sent" not in cols:
+            db.execute("ALTER TABLE media_spaces ADD COLUMN rules_sent INTEGER NOT NULL DEFAULT 0")
+        db.commit()
+
+def mark_rules_sent(guild_id: int, owner_id: int) -> None:
+    with closing(get_db()) as db:
+        db.execute("UPDATE media_spaces SET rules_sent = 1 WHERE guild_id = ? AND owner_id = ?",
+                   (str(guild_id), str(owner_id)))
         db.commit()
 
 def get_space(guild_id: int, owner_id: int) -> Optional[sqlite3.Row]:
@@ -141,6 +153,32 @@ def error_card(title: str, description: Optional[str] = None) -> Card:
     card = ui_v2.err_card(title, description)
     card.set_footer(text=FOOTER)
     return card
+
+def requirements_card() -> Card:
+    """What every clip posted in a media space has to meet (2026-12-19)."""
+    card = media_card("Clip requirements", "Every clip you post here has to follow these:", icon_key="rules")
+    card.add_text("\n".join(f"{icon('dot')}{line}" for line in (
+        "**1920x1080 only.** No stretched res.",
+        "**Record with NVIDIA, OBS or any other recorder**, as long as the clips meet the quality rules.",
+        "**High quality clips.** No blurry, laggy or low-bitrate clips.",
+    )))
+    card.add_text("**How to upload**\n" + "\n".join(f"{icon('dot')}{line}" for line in (
+        "Upload your clips to **Google Drive** and post the link here.",
+        "**One folder for each server**, named after that server.",
+        "**Put your Discord name in every file name**, like `yourname - clip 1.mp4`.",
+    )))
+    card.add_text("Clips that don't meet these won't be used.")
+    return card
+
+async def send_requirements(channel: discord.abc.Messageable, guild_id: int, owner_id: int) -> bool:
+    """Post the requirements card in a space's text channel and remember it was sent. Never raises."""
+    try:
+        await channel.send(view=requirements_card().view(), allowed_mentions=ui_v2.NO_PINGS)
+    except Exception as ex:
+        log.warning("[requirements] could not post in %s: %s", getattr(channel, "id", channel), ex)
+        return False
+    mark_rules_sent(guild_id, owner_id)
+    return True
 
 async def send_log(guild: discord.Guild, card: Card) -> None:
     """Post a card in the log channel, when one is set. Never raises."""
@@ -189,6 +227,16 @@ def channel_slug(name: str) -> str:
     """Text channel names: lower case, dashes for anything that isn't a letter or number."""
     slug = re.sub(r"[^\w]+", "-", name.lower(), flags=re.UNICODE).strip("-_")
     return slug[:90] or "media"
+
+def next_space_number(guild: discord.Guild) -> int:
+    """The lowest number, from 1, that no media space, category or role in this server is named after."""
+    names = [r["name"] for r in list_spaces(guild.id) if any(space_parts(guild, r).values())]
+    names += [c.name for c in guild.categories] + [r.name for r in guild.roles]
+    used = {int(n) for n in (str(x).strip() for x in names) if n.isascii() and n.isdigit()}
+    n = 1
+    while n in used:
+        n += 1
+    return n
 
 def _colour_names() -> dict:
     """The colour names discord.py knows ('green', 'dark_green', 'gold', 'blurple'...), each with its maker."""
@@ -242,13 +290,14 @@ async def build_space(guild: discord.Guild, member: discord.Member, name: str, *
     If a step fails, what was already made is deleted again and the error goes up."""
     made = []
     try:
+        # hoist: the role's members show in their own group in the member list (2026-12-19)
         role = await guild.create_role(
-            name=name, colour=colour or discord.Colour.default(), hoist=False, mentionable=False, reason=reason
+            name=name, colour=colour or discord.Colour.default(), hoist=True, mentionable=False, reason=reason
         )
         made.append(role)
         # The same permissions on the category and on both channels, so the channels show as synced with it
         overwrites = space_overwrites(guild, role, staff_roles, public)
-        category = await guild.create_category(name, overwrites=overwrites, reason=reason)
+        category = await guild.create_category(category_name(name, member), overwrites=overwrites, reason=reason)
         made.append(category)
         text = await guild.create_text_channel(
             channel_slug(name), category=category, overwrites=overwrites, topic=f"{name}'s media space", reason=reason
@@ -270,6 +319,46 @@ async def build_space(guild: discord.Guild, member: discord.Member, name: str, *
         except Exception as ex:
             log.warning("could not move the category under %s: %s", after_category.name, ex)
     return {"role": role, "category": category, "text": text, "voice": voice}
+
+def category_name(space_name: str, member) -> str:
+    """The space's number and the owner's name, like '2 • alex' (2026-12-19). The role keeps just the number."""
+    who = clean_name(getattr(member, "display_name", None) or getattr(member, "name", "") or "")
+    return f"{space_name} • {who}"[:100] if who else space_name
+
+async def update_old_spaces(guild: discord.Guild) -> None:
+    """Spaces made before 2026-12-19: show their role separately in the member list, and put the owner's name in
+    a category still named just by its number (one renamed by hand is left alone). Never raises."""
+    for rec in list_spaces(guild.id):
+        text = guild.get_channel(int(rec["text_id"])) if rec["text_id"] else None
+        if text is not None and not rec["rules_sent"]:
+            if await send_requirements(text, guild.id, int(rec["owner_id"])):
+                log.info("[update] clip requirements posted in %s (%s)", text.name, text.id)
+        role = guild.get_role(int(rec["role_id"])) if rec["role_id"] else None
+        if role is not None and not role.hoist:
+            try:
+                await role.edit(hoist=True, reason="Media space roles are shown separately in the member list")
+                log.info("[update] role %s (%s) now shown separately", role.name, role.id)
+            except Exception as ex:
+                log.warning("[update] could not change role %s (%s): %s", role.name, role.id, ex)
+        category = guild.get_channel(int(rec["category_id"])) if rec["category_id"] else None
+        if category is not None and category.name == rec["name"]:
+            try:
+                owner = guild.get_member(int(rec["owner_id"])) or await guild.fetch_member(int(rec["owner_id"]))
+            except Exception:
+                owner = None
+            if owner is None:
+                try:
+                    owner = await bot.fetch_user(int(rec["owner_id"]))   # left the server: their account name
+                except Exception as ex:
+                    log.warning("[update] owner %s of %s not found: %s", rec["owner_id"], rec["name"], ex)
+                    continue
+            new = category_name(rec["name"], owner)
+            if new != category.name:
+                try:
+                    await category.edit(name=new, reason="Media space categories show the owner's name")
+                    log.info("[update] category %s renamed to %s", category.id, new)
+                except Exception as ex:
+                    log.warning("[update] could not rename category %s: %s", category.id, ex)
 
 def space_parts(guild: discord.Guild, rec) -> dict:
     """What is still there of a saved space: its category, every channel to delete, and its role."""
@@ -330,16 +419,14 @@ def _missing_bot_perms(guild: discord.Guild) -> list:
 @media.command(name="create", description="Give someone their own media space: a role, a category, a text and a voice channel")
 @app_commands.describe(
     member="Who it's for: they get the role",
-    name="Name for the role, category and channels (default: their name)",
-    public="Let everyone see it and join the voice channel (default: only them and staff)",
     color="Role colour, like #22c55e or green (default: none)",
 )
 async def media_create(interaction: discord.Interaction, member: discord.Member,
-                       name: Optional[app_commands.Range[str, 1, 60]] = None,
-                       public: bool = False, color: Optional[str] = None):
+                       color: Optional[str] = None):
     if not await _staff_or_refuse(interaction):
         return
     guild = interaction.guild
+    public = False   # every space is private since 2026-12-13 (the command's public option was taken off)
     if member.bot:
         await ui_v2.reply(interaction, error_card("Not for bots", "Pick a person, not a bot."))
         return
@@ -354,10 +441,7 @@ async def media_create(interaction: discord.Interaction, member: discord.Member,
         await ui_v2.reply(interaction, error_card(
             "That isn't a colour", f"`{color}` didn't work. Use a hex code like `#22c55e`, or a name like `green`."))
         return
-    space_name = clean_name(name or member.display_name)
-    if not space_name:
-        await ui_v2.reply(interaction, error_card("No name", "Give the space a name with the `name` option."))
-        return
+    space_name = str(next_space_number(guild))   # always the bot's own number: there is no name option any more
 
     old = get_space(guild.id, member.id)
     if old:
@@ -407,6 +491,7 @@ async def media_create(interaction: discord.Interaction, member: discord.Member,
                                 allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False))
     except Exception as ex:
         log.warning("[create] welcome card: %s", ex)
+    await send_requirements(made["text"], guild.id, member.id)
 
     done = media_card("Media space created", f"{member.mention} now has their own media space.")
     done.add_field(name="Role", value=made["role"].mention, inline=True)
@@ -560,6 +645,8 @@ async def on_ready():
     log.info(f"Media Bot ready as {bot.user} ({bot.user.id}) in {len(bot.guilds)} server(s)")
     loaded, created = await ui_v2.sync_emojis(bot)
     log.info("icons ready: %s loaded, %s uploaded", loaded, created)
+    for g in bot.guilds:
+        await update_old_spaces(g)
     try:
         synced = await bot.tree.sync()
         log.info("Synced %d command(s): %s", len(synced), ", ".join(c.name for c in synced))

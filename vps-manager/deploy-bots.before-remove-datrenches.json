@@ -1,0 +1,98 @@
+{
+  "$comment": "Every bot on the VPS, for deploy\\vpsbots.ps1 (save / redeploy) and deploy\\new-vps.ps1 (set up a new VPS). Each part is one folder of this repo and one live folder on the VPS. 'select': git = the files the live folder's own git keeps (tracked + new, minus its .gitignore); all = every file minus 'exclude'; only = just 'include'. 'panelBot' is the VPS Manager bot id that restarts it. 'kit' lists the secrets and data that only travel in a move kit, never in git.",
+  "repo": "relievlng/vps-bots",
+  "branch": "main",
+  "parts": [
+    {
+      "id": "datrenches",
+      "name": "Da Trenches",
+      "folder": "datrenches",
+      "path": "C:\\datrenches-bot",
+      "select": "git",
+      "exclude": ["MOVED-OUT.txt"],
+      "panelBot": "da-trenches",
+      "deps": { "npm": ["package.json", "package-lock.json"] },
+      "kit": { "secrets": [".env"], "data": ["data"], "gitDir": true }
+    },
+    {
+      "id": "voidbots",
+      "name": "Void bots",
+      "folder": "voidbots",
+      "path": "C:\\Users\\wink\\Downloads\\voidbots-v2-update",
+      "select": "all",
+      "exclude": ["__pycache__/", "*.pyc", "*.log", "*.bak*", "*.prev*", "data/", "*.db", "*.db-shm", "*.db-wal", "bot.py"],
+      "$excludeNote": "bot.py is the old KeyLock v4 bot (not run) and has a Discord token written in it, so it stays off GitHub.",
+      "panelBot": "voidbots",
+      "deps": { "pip": ["requirements.txt"], "pipExtra": ["Pillow"] },
+      "kit": { "secrets": [], "data": [] }
+    },
+    {
+      "id": "voidbots-vps",
+      "name": "Void start scripts",
+      "folder": "voidbots-vps",
+      "path": "C:\\voidbots",
+      "select": "only",
+      "include": ["start-bots.ps1", "register-voidbots-task.ps1"],
+      "panelBot": "voidbots",
+      "kit": { "secrets": ["void.env", "staff.env", "customer.env", "media.env"], "data": ["data"] }
+    },
+    {
+      "id": "novel",
+      "name": "Novel",
+      "folder": "novel",
+      "path": "C:\\Users\\wink\\Documents\\Bot\\Bot",
+      "select": "git",
+      "exclude": [],
+      "panelBot": "novel",
+      "deps": { "pip": ["requirements.txt"] },
+      "kit": { "secrets": [".env"], "data": ["data"], "mariadb": ".env", "gitDir": true }
+    },
+    {
+      "id": "048",
+      "name": "048",
+      "folder": "048",
+      "path": "C:\\discord-bot",
+      "select": "all",
+      "exclude": ["data/", "node_modules/", "logs/", "*.log", "cloudflared.exe", "*.zip"],
+      "panelBot": "server-manager",
+      "deps": { "npm": ["package.json", "package-lock.json"] },
+      "kit": { "secrets": [".env"], "data": ["data"] }
+    },
+    {
+      "id": "auto-update",
+      "name": "GitHub auto-update",
+      "folder": "auto-update",
+      "path": "C:\\auto-update",
+      "select": "only",
+      "include": ["*.ps1"],
+      "exclude": ["*.before-*"],
+      "kit": { "secrets": [], "data": [] }
+    },
+    {
+      "id": "vps-manager",
+      "name": "VPS Manager website",
+      "folder": "vps-manager",
+      "path": "C:\\Users\\wink\\Documents\\Bot\\control-panel",
+      "select": "git",
+      "exclude": ["bots.json.bak-*"],
+      "website": true,
+      "deps": { "npm": ["package.json", "package-lock.json"], "build": true },
+      "kit": { "secrets": [".env"], "data": [] }
+    }
+  ],
+  "move": {
+    "$comment": "Only used when moving to a new VPS (deploy\\new-vps.ps1). 'folders' carry tunnel settings and credentials, so they travel in the move kit (never in git); each runs as a Windows service there ('task': here it's that scheduled task instead). 'tasks' are the scheduled tasks the kit copies (they run as SYSTEM on the new VPS). The handover turns them off here first, then stops every bot, so no bot runs on both VPSs; the panel's own task keeps running here until the move is done.",
+    "folders": [
+      { "id": "tunnel-winksleftnut", "path": "C:\\ProgramData\\winksleftnut-tunnel", "service": "cloudflared-winksleftnut" },
+      { "id": "tunnel-discordbot", "path": "C:\\ProgramData\\discordbot-tunnel", "service": "cloudflared-discordbot" },
+      { "id": "tunnel-novel", "path": "C:\\Users\\wink\\.cloudflared", "service": "cloudflared-novel-bot" },
+      { "id": "tunnel-048", "path": "C:\\Users\\Administrator\\.cloudflared", "service": "cloudflared-048", "task": "CloudflaredTunnel", "config": "config.yml" }
+    ],
+    "skip": ["*.log", "*.bak", "*.bak-*", "*.before-*"],
+    "tasks": ["DaTrenchesBots", "DaTrenchesRelay", "DiscordBot", "VoidBots", "GitHub Auto-Update", "Keep Bot Running", "Bot Control Panel"],
+    "helpers": ["Keep Bot Running", "GitHub Auto-Update", "DaTrenchesRelay"],
+    "panel": { "part": "vps-manager", "task": "Bot Control Panel", "port": 8095 },
+    "runtimes": { "node": "26.13.1", "python": "3.12.10", "pythonDir": "C:\\Python312", "mariadb": "13.1.2" },
+    "cloudflared": "C:\\Program Files (x86)\\cloudflared\\cloudflared.exe"
+  }
+}
